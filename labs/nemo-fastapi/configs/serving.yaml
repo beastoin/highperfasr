@@ -33,6 +33,9 @@ batcher:
   max_wait_seconds: 0.002
   max_queue_depth: 4096
   max_upload_bytes: 536870912
+  # Total retained audio bytes per request (shared across all batch files).
+  # Conversion rejects overflow; max_file_duration_sec also applies during decode.
+  max_decoded_bytes: 536870912
   vram_safety_factor: 0.8
   vram_bytes_per_t2: 136.6
   starvation_timeout_sec: 5.0

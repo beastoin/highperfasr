@@ -20,16 +20,17 @@ from pathlib import Path
 from typing import Optional
 
 import uvicorn
-from fastapi import FastAPI, File, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
+from highperfasr.backends import resolve_backend
 from highperfasr.batch_engine import BatchEngine, QueueFullError
 from highperfasr.compat import apply_compat
 from highperfasr.config import load_config
-from highperfasr.gpu_worker import GPUWorker
+from highperfasr.gpu_worker import GPUWorker, WorkType
 from highperfasr.stream_engine import ChunkTooLargeError, StreamEngine, StreamExpiredError, TooManyStreamsError
 
 logging.basicConfig(
@@ -73,17 +74,19 @@ def _validate_startup_config() -> None:
     if serving_mode not in _VALID_MODES:
         raise RuntimeError("Invalid mode '%s' — must be one of: batch, stream, both" % serving_mode)
 
+    has_embedding_cfg = bool(config.get("embedding_model", {}).get("name"))
     if _batch_enabled():
         batch_cfg = config.get("batch_model")
-        if not batch_cfg:
-            raise RuntimeError(f"mode={serving_mode} requires batch_model config")
+        if not batch_cfg and not has_embedding_cfg:
+            raise RuntimeError(f"mode={serving_mode} requires batch_model or embedding_model config")
 
-        attention_mode = batch_cfg.get("attention_mode", "full")
-        if attention_mode not in _VALID_ATTENTION_MODES:
-            raise RuntimeError(
-                "Invalid batch_model.attention_mode '%s' — must be one of: %s"
-                % (attention_mode, ", ".join(_VALID_ATTENTION_MODES))
-            )
+        if batch_cfg:
+            attention_mode = batch_cfg.get("attention_mode", "full")
+            if attention_mode not in _VALID_ATTENTION_MODES:
+                raise RuntimeError(
+                    "Invalid batch_model.attention_mode '%s' — must be one of: %s"
+                    % (attention_mode, ", ".join(_VALID_ATTENTION_MODES))
+                )
 
     if _stream_enabled():
         stream_cfg = config.get("stream_model")
@@ -113,19 +116,32 @@ async def lifespan(app: FastAPI):
         stream_section = config.get("stream", {})
         stream_cfg["max_concurrent_streams"] = stream_section.get("max_concurrent_streams", 256)
 
-    gpu_worker = GPUWorker()
-    gpu_worker.start(batch_cfg=batch_cfg, stream_cfg=stream_cfg)
+    embedding_cfg = config.get("embedding_model", {})
+
+    backend_type = config.get("backend", "nemo")
+    if embedding_cfg.get("name") and backend_type == "nemo":
+        from highperfasr.backends import EG2Backend
+        embedding_backend = EG2Backend()
+    else:
+        embedding_backend = None
+
+    backend = resolve_backend(backend_type)
+    gpu_worker = GPUWorker(backend=backend, embedding_backend=embedding_backend)
+    gpu_worker.start(batch_cfg=batch_cfg, stream_cfg=stream_cfg, embedding_cfg=embedding_cfg)
     log.info("Waiting for GPU models to load...")
     gpu_worker.wait_ready(timeout=600)
 
     if _batch_enabled() and not gpu_worker.has_batch:
-        log.warning(f"mode={serving_mode} but batch model did not load — disabling batch endpoints")
-        serving_mode = "stream" if serving_mode == "both" else serving_mode
+        if gpu_worker.has_embeddings:
+            log.info("No batch model loaded — running in embedding-only mode")
+        else:
+            log.warning(f"mode={serving_mode} but batch model did not load — disabling batch endpoints")
+            serving_mode = "stream" if serving_mode == "both" else serving_mode
     if _stream_enabled() and not gpu_worker.has_stream:
         log.warning(f"mode={serving_mode} but stream model did not load — disabling stream endpoints")
         serving_mode = "batch" if serving_mode == "both" else serving_mode
 
-    if _batch_enabled():
+    if _batch_enabled() and gpu_worker.has_batch:
         batcher_cfg = config.get("batcher", {})
         batch_engine = BatchEngine(
             gpu_worker=gpu_worker,
@@ -191,6 +207,7 @@ async def health():
         "mode": serving_mode,
         "batch_model": (config.get("batch_model") or {}).get("name") if _batch_enabled() else None,
         "stream_model": (config.get("stream_model") or {}).get("name") if _stream_enabled() else None,
+        "embedding_model": (config.get("embedding_model") or {}).get("name") if (gpu_worker and gpu_worker.has_embeddings) else None,
         "uptime_seconds": round(time.monotonic() - start_time, 1),
     }
 
@@ -320,7 +337,145 @@ def _max_upload_bytes() -> int:
     return config.get("batcher", {}).get("max_upload_bytes", 100 * 1024 * 1024)
 
 
-def _save_upload_sync(src_file, suffix: str, max_bytes: int) -> str:
+def _max_decoded_bytes() -> int:
+    # Shared by all retained files in a batch request, including passthroughs.
+    return config.get("batcher", {}).get("max_decoded_bytes", _max_upload_bytes())
+
+
+_NEEDS_TRANSCODE = frozenset({
+    ".opus", ".ogg", ".webm", ".mp3", ".m4a", ".aac", ".mp4", ".mkv",
+})
+
+
+class TranscodeError(Exception):
+    pass
+
+
+_SAFE_DEMUXERS = frozenset({
+    "wav", "flac", "ogg", "mp3", "aac", "m4a", "mp4", "matroska", "webm",
+    "mov", "avi", "asf", "mpc", "ape", "wv", "tta", "tak",
+})
+
+
+def _transcode_to_wav(src_path: str, max_decoded_bytes: Optional[int] = None) -> str:
+    import struct
+    import av
+    import av.logging
+
+    _AVError = getattr(av, "FFmpegError", None) or av.AVError
+
+    wav_path = src_path + ".wav"
+    validated = False
+    try:
+        if max_decoded_bytes is None:
+            max_decoded_bytes = _max_decoded_bytes()
+        max_samples = (max_decoded_bytes - 44) // 2
+        limit_message = f"Decoded audio exceeds {max_decoded_bytes} byte limit"
+        max_duration = config.get("batch_model", {}).get("max_file_duration_sec", 0)
+        if max_duration > 0 and int(max_duration * 16000) <= max_samples:
+            max_samples = int(max_duration * 16000)
+            limit_message = f"Audio exceeds max_file_duration_sec ({max_duration}s)"
+        if max_samples <= 0:
+            raise ValueError(limit_message)
+
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+        total_samples = 0
+        pcm_chunks: list[bytes] = []
+
+        demuxer_list = ",".join(sorted(_SAFE_DEMUXERS))
+        try:
+            container = av.open(
+                src_path,
+                options={
+                    "protocol_whitelist": "file",
+                    "format_whitelist": demuxer_list,
+                },
+            )
+        except _AVError as exc:
+            raise TranscodeError(f"Cannot open audio: {exc}") from exc
+
+        def _accumulate(resampled_frames):
+            nonlocal total_samples
+            for resampled in resampled_frames:
+                raw = resampled.to_ndarray().tobytes()
+                sample_count = len(raw) // 2
+                total_samples += sample_count
+                if total_samples > max_samples:
+                    raise ValueError(limit_message)
+                pcm_chunks.append(raw)
+
+        try:
+            audio_streams = container.streams.audio
+            if not audio_streams:
+                raise TranscodeError("No audio stream found")
+            expected_duration = None
+            stream = audio_streams[0]
+            if stream.duration and stream.time_base:
+                expected_duration = float(stream.duration * stream.time_base)
+            prev_level = av.logging.get_level()
+            av.logging.set_level(av.logging.ERROR)
+            try:
+                with av.logging.Capture(local=True) as log_capture:
+                    for frame in container.decode(stream):
+                        _accumulate(resampler.resample(frame))
+                    _accumulate(resampler.resample(None))
+            finally:
+                av.logging.set_level(prev_level)
+        except _AVError as exc:
+            raise TranscodeError(f"Cannot decode audio: {exc}") from exc
+        finally:
+            container.close()
+
+        diagnostics = [
+            msg for level, _ctx, msg in log_capture
+            if level <= av.logging.ERROR
+        ]
+        if diagnostics:
+            msg = diagnostics[-1].strip()
+            if len(msg) > 500:
+                msg = msg[-500:]
+            raise TranscodeError(f"Cannot transcode to WAV: {msg}")
+
+        if expected_duration is not None and total_samples > 0:
+            actual_duration = total_samples / 16000
+            lost = expected_duration - actual_duration
+            if lost > 1.0 and actual_duration < expected_duration * 0.9:
+                raise TranscodeError(
+                    f"Decoded {actual_duration:.1f}s but expected "
+                    f"{expected_duration:.1f}s — possible corruption"
+                )
+
+        data_size = total_samples * 2
+        header = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF", 36 + data_size, b"WAVE",
+            b"fmt ", 16, 1, 1, 16000, 32000, 2, 16,
+            b"data", data_size,
+        )
+        with open(wav_path, "wb") as f:
+            f.write(header)
+            for chunk in pcm_chunks:
+                f.write(chunk)
+
+        if os.path.getsize(wav_path) > max_decoded_bytes:
+            raise ValueError(f"Decoded audio exceeds {max_decoded_bytes} byte limit")
+        validated = True
+    finally:
+        if not validated:
+            try:
+                os.unlink(wav_path)
+            except OSError:
+                pass
+        try:
+            os.unlink(src_path)
+        except OSError:
+            pass
+    return wav_path
+
+
+def _save_upload_sync(src_file, suffix: str, max_bytes: int, max_decoded_bytes: Optional[int] = None) -> str:
+    if max_decoded_bytes is None:
+        max_decoded_bytes = _max_decoded_bytes()
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
         tmp_path = tmp.name
         total = 0
@@ -334,6 +489,11 @@ def _save_upload_sync(src_file, suffix: str, max_bytes: int) -> str:
                 os.unlink(tmp_path)
                 raise ValueError(f"File exceeds {max_bytes} byte limit")
             tmp.write(chunk)
+    if suffix.lower() in _NEEDS_TRANSCODE:
+        tmp_path = _transcode_to_wav(tmp_path, max_decoded_bytes)
+    elif total > max_decoded_bytes:
+        os.unlink(tmp_path)
+        raise ValueError(f"Saved audio exceeds {max_decoded_bytes} byte limit")
     return tmp_path
 
 
@@ -367,6 +527,8 @@ async def transcribe(
         tmp_path = await loop.run_in_executor(None, functools.partial(_save_upload_sync, file.file, suffix, max_bytes))
     except ValueError as exc:
         raise HTTPException(status_code=413, detail=str(exc))
+    except TranscodeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
     try:
         result = await batch_engine.submit(tmp_path, timestamps=timestamps, owns_file=True)
@@ -393,24 +555,28 @@ async def transcribe_batch(
 
     max_bytes = _max_upload_bytes()
     loop = asyncio.get_running_loop()
+    remaining_bytes = _max_decoded_bytes()
     tmp_paths = []
+    processing_errors = {}
     submitted_paths = set()
     try:
-        for f in files:
+        for i, f in enumerate(files):
             suffix = Path(f.filename).suffix if f.filename else ".wav"
             try:
                 path = await loop.run_in_executor(
-                    None, functools.partial(_save_upload_sync, f.file, suffix, max_bytes)
+                    None, functools.partial(_save_upload_sync, f.file, suffix, max_bytes, remaining_bytes)
                 )
                 tmp_paths.append(path)
-            except ValueError:
+                remaining_bytes -= os.path.getsize(path)
+            except (ValueError, TranscodeError) as exc:
                 tmp_paths.append(None)
+                processing_errors[i] = exc
 
         tasks = []
         for i, p in enumerate(tmp_paths):
             if p is None:
                 fut = loop.create_future()
-                fut.set_exception(ValueError(f"File {files[i].filename} exceeds size limit"))
+                fut.set_exception(processing_errors[i])
                 tasks.append(fut)
             else:
                 tasks.append(batch_engine.submit(p, timestamps=timestamps, owns_file=True))
@@ -813,6 +979,141 @@ async def transcribe_raw_batch(
         return JSONResponse(content={"results": output})
     finally:
         await form.close()
+
+
+# --- Embeddings ---
+
+
+def _require_embeddings():
+    if gpu_worker is None or not gpu_worker.has_embeddings:
+        raise HTTPException(
+            status_code=404,
+            detail="Embeddings not available — configure embedding_model in server config",
+        )
+
+
+@app.post("/v1/embeddings")
+async def embed(
+    request: Request,
+    file: UploadFile | None = File(None),
+    normalize: bool = Form(True),
+    dimensions: int = Form(0),
+):
+    _require_embeddings()
+
+    content_type = request.headers.get("content-type", "")
+
+    _VALID_TEXT_MODALITIES = {"text", "code"}
+    _VALID_DIMENSIONS = {0, 128, 256, 512, 768}
+    _MAX_TEXT_BATCH = 64
+
+    if "application/json" in content_type:
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object")
+
+        text_input = body.get("input")
+        if not text_input:
+            raise HTTPException(status_code=400, detail="JSON body must include 'input' field")
+        modality = body.get("modality", "text")
+        if not isinstance(modality, str) or modality not in _VALID_TEXT_MODALITIES:
+            raise HTTPException(status_code=400, detail=f"JSON input supports modalities: {sorted(_VALID_TEXT_MODALITIES)}")
+        req_normalize = bool(body.get("normalize", True))
+        req_dimensions = body.get("dimensions", 0)
+        if not isinstance(req_dimensions, int) or req_dimensions not in _VALID_DIMENSIONS:
+            raise HTTPException(status_code=400, detail=f"dimensions must be one of: {sorted(_VALID_DIMENSIONS)}")
+
+        if isinstance(text_input, str):
+            texts = [text_input]
+        elif isinstance(text_input, list) and all(isinstance(t, str) for t in text_input):
+            texts = text_input
+        else:
+            raise HTTPException(status_code=400, detail="input must be a string or list of strings")
+        if len(texts) > _MAX_TEXT_BATCH or len(texts) == 0:
+            raise HTTPException(status_code=400, detail=f"input must contain 1 to {_MAX_TEXT_BATCH} strings")
+
+        loop = asyncio.get_running_loop()
+        payload = {
+            "modality": modality,
+            "texts": texts,
+            "normalize": req_normalize,
+            "dimensions": req_dimensions,
+        }
+        try:
+            result = await gpu_worker.submit(WorkType.EMBED, payload, loop)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=f"Embedding inference failed: {exc}")
+        embeddings = result["embeddings"]
+        return JSONResponse(content={
+            "embedding": embeddings[0] if len(embeddings) == 1 else embeddings,
+            "model": config.get("embedding_model", {}).get("name", "unknown"),
+            "modality": result["modality"],
+            "dimensions": result["dimensions"],
+        })
+
+    if file is not None:
+        if dimensions not in _VALID_DIMENSIONS:
+            raise HTTPException(status_code=400, detail=f"dimensions must be one of: {sorted(_VALID_DIMENSIONS)}")
+
+        max_bytes = _max_upload_bytes()
+        suffix = Path(file.filename).suffix if file.filename else ".wav"
+
+        from highperfasr.backends import EG2Backend
+        detected_modality = EG2Backend.detect_modality(file.filename or "audio.wav")
+
+        loop = asyncio.get_running_loop()
+        try:
+            tmp_path = await loop.run_in_executor(
+                None, functools.partial(_save_upload_sync, file.file, suffix, max_bytes)
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=413, detail=str(exc))
+
+        if detected_modality == "video":
+            payload = {
+                "modality": "video",
+                "video_paths": [tmp_path],
+                "owns_files": True,
+                "normalize": normalize,
+                "dimensions": dimensions,
+            }
+        elif detected_modality == "image":
+            payload = {
+                "modality": "image",
+                "image_paths": [tmp_path],
+                "owns_files": True,
+                "normalize": normalize,
+                "dimensions": dimensions,
+            }
+        else:
+            payload = {
+                "modality": "audio",
+                "audio_paths": [tmp_path],
+                "owns_files": True,
+                "normalize": normalize,
+                "dimensions": dimensions,
+            }
+
+        try:
+            result = await gpu_worker.submit(WorkType.EMBED, payload, loop)
+        except RuntimeError as exc:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise HTTPException(status_code=500, detail=f"Embedding inference failed: {exc}")
+        embeddings = result["embeddings"]
+        return JSONResponse(content={
+            "embedding": embeddings[0],
+            "model": config.get("embedding_model", {}).get("name", "unknown"),
+            "modality": result["modality"],
+            "dimensions": result["dimensions"],
+        })
+
+    raise HTTPException(status_code=400, detail="Provide JSON body with 'input' or multipart form with 'file'")
 
 
 # --- Streaming Transcription ---
