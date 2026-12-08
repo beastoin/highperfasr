@@ -332,14 +332,13 @@ def _transcode_to_wav(src_path: str) -> str:
 
     wav_path = src_path + ".wav"
     try:
-        result = subprocess.run(
+        subprocess.run(
             [
-                "ffmpeg", "-y",
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                 "-protocol_whitelist", "file",
                 "-format_whitelist", _FFMPEG_DEMUXERS,
                 "-i", src_path,
                 "-ar", "16000", "-ac", "1",
-                "-t", "7200",
                 "-f", "wav", wav_path,
             ],
             capture_output=True,
@@ -354,7 +353,7 @@ def _transcode_to_wav(src_path: str) -> str:
                 pass
         raise TranscodeError("Transcode timed out (30s limit)")
     except subprocess.CalledProcessError as exc:
-        stderr = exc.stderr[:500].decode(errors="replace") if exc.stderr else ""
+        stderr = exc.stderr[-500:].decode(errors="replace").strip() if exc.stderr else ""
         for p in (wav_path, src_path):
             try:
                 os.unlink(p)
@@ -453,23 +452,25 @@ async def transcribe_batch(
     max_bytes = _max_upload_bytes()
     loop = asyncio.get_running_loop()
     tmp_paths = []
+    processing_errors = {}
     submitted_paths = set()
     try:
-        for f in files:
+        for i, f in enumerate(files):
             suffix = Path(f.filename).suffix if f.filename else ".wav"
             try:
                 path = await loop.run_in_executor(
                     None, functools.partial(_save_upload_sync, f.file, suffix, max_bytes)
                 )
                 tmp_paths.append(path)
-            except (ValueError, TranscodeError):
+            except (ValueError, TranscodeError) as exc:
                 tmp_paths.append(None)
+                processing_errors[i] = exc
 
         tasks = []
         for i, p in enumerate(tmp_paths):
             if p is None:
                 fut = loop.create_future()
-                fut.set_exception(ValueError(f"File {files[i].filename} failed to process"))
+                fut.set_exception(processing_errors[i])
                 tasks.append(fut)
             else:
                 tasks.append(batch_engine.submit(p, timestamps=timestamps, owns_file=True))

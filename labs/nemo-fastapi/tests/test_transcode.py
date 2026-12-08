@@ -2,13 +2,15 @@
 
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi.testclient import TestClient
 
 SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(SRC_DIR) not in sys.path:
@@ -74,6 +76,9 @@ class TestTranscodeToWav:
         args = mock_run.call_args
         cmd = args[0][0]
         assert cmd[0] == "ffmpeg"
+        assert "-t" not in cmd  # Duration limits belong to the inference worker; never truncate.
+        assert "-hide_banner" in cmd
+        assert cmd[cmd.index("-loglevel") + 1] == "error"
         assert "-protocol_whitelist" in cmd
         assert "file" in cmd[cmd.index("-protocol_whitelist") + 1]
         assert "-format_whitelist" in cmd
@@ -142,6 +147,34 @@ class TestTranscodeToWav:
         with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("ffmpeg", 30)):
             with pytest.raises(_TranscodeError(), match="timed out"):
                 _transcode_to_wav(str(src))
+
+    def test_ffmpeg_failure_keeps_final_diagnostic(self, tmp_path):
+        src = tmp_path / "audio.opus"
+        src.write_bytes(b"corrupt opus data")
+        diagnostic = "Error opening input file: Invalid data found when processing input"
+        exc = subprocess.CalledProcessError(1, "ffmpeg", stderr=b"x" * 600 + diagnostic.encode())
+
+        with patch("subprocess.run", side_effect=exc):
+            with pytest.raises(_TranscodeError(), match=diagnostic) as error:
+                _transcode_to_wav(str(src))
+
+        assert len(str(error.value)) <= len("Cannot transcode to WAV: ") + 500
+        assert not src.exists()
+
+    @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+    def test_corrupt_input_reports_real_ffmpeg_diagnostic(self, tmp_path):
+        src = tmp_path / "audio.opus"
+        src.write_bytes(b"corrupt opus data")
+
+        with pytest.raises(_TranscodeError()) as error:
+            _transcode_to_wav(str(src))
+
+        message = str(error.value)
+        assert "Invalid data found" in message
+        assert "ffmpeg version" not in message
+        assert "configuration:" not in message
+        assert not src.exists()
+        assert not Path(str(src) + ".wav").exists()
 
     def test_timeout_cleans_both_files(self, tmp_path):
         src = tmp_path / "audio.opus"
@@ -233,3 +266,88 @@ class TestSaveUploadTranscode:
         with patch("highperfasr.server._transcode_to_wav", side_effect=_TranscodeError()("bad file")):
             with pytest.raises(_TranscodeError(), match="bad file"):
                 _save_upload_sync(fake_file, ".opus", 10 * 1024 * 1024)
+
+
+class TestTranscodeAPI:
+    @pytest.mark.parametrize(
+        ("failure", "status", "detail"),
+        [
+            (FileNotFoundError("ffmpeg"), 422, "ffmpeg not installed"),
+            (subprocess.TimeoutExpired("ffmpeg", 30), 422, "Transcode timed out (30s limit)"),
+            (
+                subprocess.CalledProcessError(1, "ffmpeg", stderr=b"Invalid data found"),
+                422,
+                "Cannot transcode to WAV: Invalid data found",
+            ),
+            (None, 413, "File exceeds 4 byte limit"),
+        ],
+    )
+    def test_single_and_batch_preserve_processing_errors(self, monkeypatch, tmp_path, failure, status, detail):
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        monkeypatch.setattr(_server_mod, "config", {"batcher": {"max_upload_bytes": 4 if failure is None else 1024}})
+        engine = MagicMock()
+        engine.submit = AsyncMock()
+        monkeypatch.setattr(_server_mod, "batch_engine", engine)
+
+        client = TestClient(_server_mod.app)
+        try:
+            with patch("subprocess.run", side_effect=failure):
+                single = client.post("/v1/transcriptions", files={"file": ("bad.opus", b"corrupt")})
+                batch = client.post("/v1/transcriptions:batch", files={"files": ("bad.opus", b"corrupt")})
+        finally:
+            client.close()
+
+        assert single.status_code == status
+        assert single.json() == {"detail": detail}
+        assert batch.status_code == 200
+        assert batch.json() == {"results": [{"error": detail, "file": "bad.opus"}]}
+        engine.submit.assert_not_awaited()
+        assert list(tmp_path.iterdir()) == []
+
+    def test_batch_keeps_successes_and_distinct_errors_in_order(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        monkeypatch.setattr(_server_mod, "config", {"batcher": {"max_upload_bytes": 16}})
+
+        async def submit(path, *, timestamps, owns_file):
+            assert Path(path).read_bytes() == b"RIFF"
+            assert timestamps is True
+            assert owns_file is True
+            os.unlink(path)
+            return {"text": "recognized speech"}
+
+        engine = MagicMock()
+        engine.submit = AsyncMock(side_effect=submit)
+        monkeypatch.setattr(_server_mod, "batch_engine", engine)
+        failures = [
+            subprocess.TimeoutExpired("ffmpeg", 30),
+            FileNotFoundError("ffmpeg"),
+            subprocess.CalledProcessError(1, "ffmpeg", stderr=b"Invalid data found"),
+        ]
+        client = TestClient(_server_mod.app)
+        try:
+            with patch("subprocess.run", side_effect=failures):
+                response = client.post(
+                    "/v1/transcriptions:batch?timestamps=true",
+                    files=[
+                        ("files", ("timeout.opus", b"corrupt")),
+                        ("files", ("good.wav", b"RIFF")),
+                        ("files", ("missing.opus", b"corrupt")),
+                        ("files", ("invalid.opus", b"corrupt")),
+                        ("files", ("oversized.wav", b"x" * 17)),
+                    ],
+                )
+        finally:
+            client.close()
+
+        assert response.status_code == 200
+        assert response.json() == {
+            "results": [
+                {"file": "timeout.opus", "error": "Transcode timed out (30s limit)"},
+                {"text": "recognized speech"},
+                {"file": "missing.opus", "error": "ffmpeg not installed"},
+                {"file": "invalid.opus", "error": "Cannot transcode to WAV: Invalid data found"},
+                {"file": "oversized.wav", "error": "File exceeds 16 byte limit"},
+            ]
+        }
+        engine.submit.assert_awaited_once()
+        assert list(tmp_path.iterdir()) == []
