@@ -123,11 +123,12 @@ class TestTranscodeToWav:
 
     def test_cannot_open_raises_transcode_error(self, tmp_path, monkeypatch):
         import av
+        _AVError = getattr(av, "FFmpegError", None) or av.AVError
         monkeypatch.setattr(_server_mod, "config", {})
         src = tmp_path / "audio.opus"
         src.write_bytes(b"fake opus data")
 
-        with patch("av.open", side_effect=av.AVError(-1, "Invalid data")):
+        with patch("av.open", side_effect=_AVError(-1, "Invalid data")):
             with pytest.raises(_TranscodeError(), match="Cannot open audio"):
                 _transcode_to_wav(str(src))
 
@@ -145,13 +146,17 @@ class TestTranscodeToWav:
 
     def test_decode_error_raises_transcode_error(self, tmp_path, monkeypatch):
         import av
+        _AVError = getattr(av, "FFmpegError", None) or av.AVError
         monkeypatch.setattr(_server_mod, "config", {})
         src = tmp_path / "audio.opus"
         src.write_bytes(b"fake opus data")
 
         mock_container = MagicMock()
-        mock_container.streams.audio = [MagicMock()]
-        mock_container.decode.side_effect = av.AVError(-1, "Decode error")
+        mock_stream = MagicMock()
+        mock_stream.duration = None
+        mock_stream.time_base = None
+        mock_container.streams.audio = [mock_stream]
+        mock_container.decode.side_effect = _AVError(-1, "Decode error")
         with patch("av.open", return_value=mock_container), \
              patch("av.AudioResampler"):
             with pytest.raises(_TranscodeError(), match="Cannot decode audio"):
@@ -159,11 +164,12 @@ class TestTranscodeToWav:
 
     def test_wav_output_cleaned_on_failure(self, tmp_path, monkeypatch):
         import av
+        _AVError = getattr(av, "FFmpegError", None) or av.AVError
         monkeypatch.setattr(_server_mod, "config", {})
         src = tmp_path / "audio.opus"
         src.write_bytes(b"fake opus data")
 
-        with patch("av.open", side_effect=av.AVError(-1, "Invalid data")):
+        with patch("av.open", side_effect=_AVError(-1, "Invalid data")):
             with pytest.raises(_TranscodeError()):
                 _transcode_to_wav(str(src))
 

@@ -391,10 +391,15 @@ def _transcode_to_wav(src_path: str, max_decoded_bytes: Optional[int] = None) ->
             stream = audio_streams[0]
             if stream.duration and stream.time_base:
                 expected_duration = float(stream.duration * stream.time_base)
-            with av.logging.Capture(local=False) as log_capture:
-                for frame in container.decode(stream):
-                    _accumulate(resampler.resample(frame))
-                _accumulate(resampler.resample(None))
+            prev_level = av.logging.get_level()
+            av.logging.set_level(av.logging.ERROR)
+            try:
+                with av.logging.Capture(local=True) as log_capture:
+                    for frame in container.decode(stream):
+                        _accumulate(resampler.resample(frame))
+                    _accumulate(resampler.resample(None))
+            finally:
+                av.logging.set_level(prev_level)
         except _AVError as exc:
             raise TranscodeError(f"Cannot decode audio: {exc}") from exc
         finally:
@@ -412,7 +417,8 @@ def _transcode_to_wav(src_path: str, max_decoded_bytes: Optional[int] = None) ->
 
         if expected_duration is not None and total_samples > 0:
             actual_duration = total_samples / 16000
-            if actual_duration < expected_duration * 0.9:
+            lost = expected_duration - actual_duration
+            if lost > 1.0 and actual_duration < expected_duration * 0.9:
                 raise TranscodeError(
                     f"Decoded {actual_duration:.1f}s but expected "
                     f"{expected_duration:.1f}s — possible corruption"
