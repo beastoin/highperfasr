@@ -352,7 +352,7 @@ def _transcode_to_wav(src_path: str, max_decoded_bytes: Optional[int] = None) ->
         if max_samples <= 0:
             raise ValueError(limit_message)
 
-        subprocess.run(
+        result = subprocess.run(
             [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                 "-protocol_whitelist", "file",
@@ -368,6 +368,11 @@ def _transcode_to_wav(src_path: str, max_decoded_bytes: Optional[int] = None) ->
             timeout=30,
             check=True,
         )
+        # ffmpeg can skip corrupt packets/pages and still exit zero. At error
+        # log level, any diagnostic means the output may have lost audio.
+        if result.stderr:
+            stderr = result.stderr[-500:].decode(errors="replace").strip()
+            raise TranscodeError(f"Cannot transcode to WAV: {stderr}")
         with wave.open(wav_path, "rb") as wav:
             if wav.getnframes() > max_samples:
                 raise ValueError(limit_message)

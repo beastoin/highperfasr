@@ -41,7 +41,7 @@ def _write_wav(path, samples=160):
 
 def _fake_transcode(cmd, **kwargs):
     _write_wav(cmd[-1])
-    return subprocess.CompletedProcess(cmd, 0)
+    return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
 
 
 class TestNeedsTranscode:
@@ -174,6 +174,24 @@ class TestTranscodeToWav:
 
         assert len(str(error.value)) <= len("Cannot transcode to WAV: ") + 500
         assert not src.exists()
+
+    @pytest.mark.parametrize("diagnostic", [b"CRC mismatch!", b"Invalid packet: \xff"])
+    def test_zero_exit_with_error_diagnostic_rejects_output(self, tmp_path, diagnostic):
+        src = tmp_path / "audio.opus"
+        src.write_bytes(b"corrupt opus data")
+
+        def partial_decode(cmd, **kwargs):
+            _write_wav(cmd[-1])
+            return subprocess.CompletedProcess(cmd, 0, stderr=b"x" * 600 + diagnostic)
+
+        with patch("subprocess.run", side_effect=partial_decode):
+            with pytest.raises(_TranscodeError()) as error:
+                _transcode_to_wav(str(src))
+
+        assert diagnostic.decode(errors="replace") in str(error.value)
+        assert len(str(error.value)) <= len("Cannot transcode to WAV: ") + 500
+        assert not src.exists()
+        assert not Path(str(src) + ".wav").exists()
 
     @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
     def test_corrupt_input_reports_real_ffmpeg_diagnostic(self, tmp_path):
@@ -367,6 +385,80 @@ class TestTranscodeAPI:
             ]
         }
         engine.submit.assert_awaited_once()
+        assert list(tmp_path.iterdir()) == []
+
+
+@pytest.fixture
+def corrupted_opus(tmp_path):
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+    path = tmp_path / "original.opus"
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=5",
+            "-c:a", "libopus", str(path),
+        ],
+        check=True, capture_output=True, timeout=30,
+    )
+    data = bytearray(path.read_bytes())
+    path.unlink()
+    # Corrupt an interior audio page without updating its Ogg checksum.
+    # ffmpeg skips this page but exits zero after decoding the remaining audio.
+    position = 0
+    for _ in range(3):
+        assert data[position:position + 4] == b"OggS"
+        segments = data[position + 26]
+        position += 27 + segments + sum(data[position + 27:position + 27 + segments])
+    assert data[position:position + 4] == b"OggS"
+    data[position + 27 + data[position + 26] + 10] ^= 255
+    return bytes(data)
+
+
+class TestCorruptOpus:
+    def test_real_zero_exit_with_lost_audio_is_rejected(self, tmp_path, corrupted_opus):
+        src = tmp_path / "corrupt.opus"
+        src.write_bytes(corrupted_opus)
+        decoded = tmp_path / "partial.wav"
+        result = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(src),
+                "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(decoded),
+            ],
+            check=True, capture_output=True, timeout=30,
+        )
+        assert result.returncode == 0
+        assert b"CRC mismatch" in result.stderr
+        with wave.open(str(decoded), "rb") as wav:
+            assert 0 < wav.getnframes() < 5 * 16000
+        decoded.unlink()
+
+        with pytest.raises(_TranscodeError(), match="CRC mismatch"):
+            _transcode_to_wav(str(src))
+
+        assert list(tmp_path.iterdir()) == []
+
+    def test_api_rejects_corruption_without_inference(self, monkeypatch, tmp_path, corrupted_opus):
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        engine = MagicMock()
+        engine.submit = AsyncMock()
+        monkeypatch.setattr(_server_mod, "batch_engine", engine)
+
+        client = TestClient(_server_mod.app)
+        try:
+            single = client.post("/v1/transcriptions", files={"file": ("bad.opus", corrupted_opus)})
+            batch = client.post("/v1/transcriptions:batch", files={"files": ("bad.opus", corrupted_opus)})
+        finally:
+            client.close()
+
+        assert single.status_code == 422
+        assert "CRC mismatch" in single.json()["detail"]
+        assert batch.status_code == 200
+        assert len(batch.json()["results"]) == 1
+        result = batch.json()["results"][0]
+        assert result["file"] == "bad.opus"
+        assert "CRC mismatch" in result["error"]
+        engine.submit.assert_not_awaited()
         assert list(tmp_path.iterdir()) == []
 
 
