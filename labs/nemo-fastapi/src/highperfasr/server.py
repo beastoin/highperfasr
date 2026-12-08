@@ -320,25 +320,54 @@ _NEEDS_TRANSCODE = frozenset({
     ".opus", ".ogg", ".webm", ".mp3", ".m4a", ".aac", ".mp4", ".mkv",
 })
 
+_FFMPEG_DEMUXERS = "ogg,matroska,webm,mp3,mov,aac,flac,wav,pcm_s16le"
+
+
+class TranscodeError(Exception):
+    pass
+
 
 def _transcode_to_wav(src_path: str) -> str:
     import subprocess
 
     wav_path = src_path + ".wav"
     try:
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", src_path, "-ar", "16000", "-ac", "1", "-f", "wav", wav_path],
+        result = subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-protocol_whitelist", "file",
+                "-format_whitelist", _FFMPEG_DEMUXERS,
+                "-i", src_path,
+                "-ar", "16000", "-ac", "1",
+                "-t", "7200",
+                "-f", "wav", wav_path,
+            ],
             capture_output=True,
             timeout=30,
             check=True,
         )
-    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+    except subprocess.TimeoutExpired:
+        for p in (wav_path, src_path):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        raise TranscodeError("Transcode timed out (30s limit)")
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr[:500].decode(errors="replace") if exc.stderr else ""
+        for p in (wav_path, src_path):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        raise TranscodeError(f"Cannot transcode to WAV: {stderr}") from exc
+    except FileNotFoundError:
         try:
-            os.unlink(wav_path)
+            os.unlink(src_path)
         except OSError:
             pass
-        raise ValueError(f"Cannot transcode to WAV: {exc}") from exc
-    finally:
+        raise TranscodeError("ffmpeg not installed") from None
+    else:
         try:
             os.unlink(src_path)
         except OSError:
@@ -395,6 +424,8 @@ async def transcribe(
         tmp_path = await loop.run_in_executor(None, functools.partial(_save_upload_sync, file.file, suffix, max_bytes))
     except ValueError as exc:
         raise HTTPException(status_code=413, detail=str(exc))
+    except TranscodeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
     try:
         result = await batch_engine.submit(tmp_path, timestamps=timestamps, owns_file=True)
@@ -431,14 +462,14 @@ async def transcribe_batch(
                     None, functools.partial(_save_upload_sync, f.file, suffix, max_bytes)
                 )
                 tmp_paths.append(path)
-            except ValueError:
+            except (ValueError, TranscodeError):
                 tmp_paths.append(None)
 
         tasks = []
         for i, p in enumerate(tmp_paths):
             if p is None:
                 fut = loop.create_future()
-                fut.set_exception(ValueError(f"File {files[i].filename} exceeds size limit"))
+                fut.set_exception(ValueError(f"File {files[i].filename} failed to process"))
                 tasks.append(fut)
             else:
                 tasks.append(batch_engine.submit(p, timestamps=timestamps, owns_file=True))

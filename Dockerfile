@@ -23,7 +23,7 @@ WORKDIR /app
 
 # Build tools needed for numba JIT compilation at first inference
 RUN apt-get update -qq \
-    && apt-get install -y --no-install-recommends gcc g++ libsndfile1 libopus-dev ffmpeg \
+    && apt-get install -y --no-install-recommends gcc g++ libsndfile1 ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 # Install NeMo from fork (includes thread-safety + streaming patches)

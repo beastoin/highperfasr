@@ -14,7 +14,18 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from highperfasr.server import _NEEDS_TRANSCODE, _transcode_to_wav
+import highperfasr.server as _server_mod
+
+_NEEDS_TRANSCODE = _server_mod._NEEDS_TRANSCODE
+_FFMPEG_DEMUXERS = _server_mod._FFMPEG_DEMUXERS
+
+
+def _transcode_to_wav(src_path: str) -> str:
+    return _server_mod._transcode_to_wav(src_path)
+
+
+def _TranscodeError():
+    return _server_mod.TranscodeError
 
 
 class TestNeedsTranscode:
@@ -61,9 +72,38 @@ class TestTranscodeToWav:
         assert result.endswith(".wav")
         mock_run.assert_called_once()
         args = mock_run.call_args
-        assert args[0][0] == ["ffmpeg", "-y", "-i", str(src), "-ar", "16000", "-ac", "1", "-f", "wav", result]
+        cmd = args[0][0]
+        assert cmd[0] == "ffmpeg"
+        assert "-protocol_whitelist" in cmd
+        assert "file" in cmd[cmd.index("-protocol_whitelist") + 1]
+        assert "-format_whitelist" in cmd
         assert args[1]["timeout"] == 30
         assert args[1]["check"] is True
+
+    def test_ssrf_prevention_protocol_whitelist(self, tmp_path):
+        src = tmp_path / "audio.opus"
+        src.write_bytes(b"fake opus data")
+
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            _transcode_to_wav(str(src))
+
+        cmd = mock_run.call_args[0][0]
+        proto_idx = cmd.index("-protocol_whitelist")
+        assert cmd[proto_idx + 1] == "file"
+
+    def test_ssrf_prevention_format_whitelist(self, tmp_path):
+        src = tmp_path / "audio.opus"
+        src.write_bytes(b"fake opus data")
+
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            _transcode_to_wav(str(src))
+
+        cmd = mock_run.call_args[0][0]
+        fmt_idx = cmd.index("-format_whitelist")
+        assert "dash" not in cmd[fmt_idx + 1]
+        assert "hls" not in cmd[fmt_idx + 1]
 
     def test_original_file_deleted_on_success(self, tmp_path):
         src = tmp_path / "audio.opus"
@@ -77,22 +117,44 @@ class TestTranscodeToWav:
 
         assert not src.exists()
 
-    def test_ffmpeg_not_found_raises(self, tmp_path):
+    def test_ffmpeg_not_found_raises_transcode_error(self, tmp_path):
         src = tmp_path / "audio.opus"
         src.write_bytes(b"fake opus data")
 
         with patch("subprocess.run", side_effect=FileNotFoundError("ffmpeg")):
-            with pytest.raises(ValueError, match="Cannot transcode"):
+            with pytest.raises(_TranscodeError(), match="ffmpeg not installed"):
                 _transcode_to_wav(str(src))
 
-    def test_ffmpeg_failure_raises(self, tmp_path):
+    def test_ffmpeg_failure_raises_transcode_error(self, tmp_path):
         src = tmp_path / "audio.opus"
         src.write_bytes(b"fake opus data")
 
-        with patch("subprocess.run",
-                    side_effect=subprocess.CalledProcessError(1, "ffmpeg")):
-            with pytest.raises(ValueError, match="Cannot transcode"):
+        exc = subprocess.CalledProcessError(1, "ffmpeg")
+        exc.stderr = b"Invalid data found"
+        with patch("subprocess.run", side_effect=exc):
+            with pytest.raises(_TranscodeError(), match="Cannot transcode"):
                 _transcode_to_wav(str(src))
+
+    def test_timeout_raises_transcode_error(self, tmp_path):
+        src = tmp_path / "audio.opus"
+        src.write_bytes(b"fake opus data")
+
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("ffmpeg", 30)):
+            with pytest.raises(_TranscodeError(), match="timed out"):
+                _transcode_to_wav(str(src))
+
+    def test_timeout_cleans_both_files(self, tmp_path):
+        src = tmp_path / "audio.opus"
+        src.write_bytes(b"fake opus data")
+        wav_path = str(src) + ".wav"
+        Path(wav_path).write_bytes(b"partial wav")
+
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("ffmpeg", 30)):
+            with pytest.raises(_TranscodeError()):
+                _transcode_to_wav(str(src))
+
+        assert not src.exists()
+        assert not Path(wav_path).exists()
 
     def test_wav_output_cleaned_on_failure(self, tmp_path):
         src = tmp_path / "audio.opus"
@@ -100,12 +162,18 @@ class TestTranscodeToWav:
         wav_path = str(src) + ".wav"
         Path(wav_path).write_bytes(b"partial wav")
 
-        with patch("subprocess.run",
-                    side_effect=subprocess.CalledProcessError(1, "ffmpeg")):
-            with pytest.raises(ValueError):
+        exc = subprocess.CalledProcessError(1, "ffmpeg")
+        exc.stderr = b"error"
+        with patch("subprocess.run", side_effect=exc):
+            with pytest.raises(_TranscodeError()):
                 _transcode_to_wav(str(src))
 
         assert not Path(wav_path).exists()
+
+    def test_ffmpeg_demuxers_excludes_network_formats(self):
+        assert "dash" not in _FFMPEG_DEMUXERS
+        assert "hls" not in _FFMPEG_DEMUXERS
+        assert "http" not in _FFMPEG_DEMUXERS
 
 
 class TestSaveUploadTranscode:
@@ -155,3 +223,13 @@ class TestSaveUploadTranscode:
         with patch("highperfasr.server._transcode_to_wav", return_value="/tmp/transcoded.wav") as mock_tc:
             path = _save_upload_sync(fake_file, ".OPUS", 10 * 1024 * 1024)
             mock_tc.assert_called_once()
+
+    def test_transcode_error_propagates(self, tmp_path):
+        from highperfasr.server import _save_upload_sync
+
+        content = b"corrupt data"
+        fake_file = io.BytesIO(content)
+
+        with patch("highperfasr.server._transcode_to_wav", side_effect=_TranscodeError()("bad file")):
+            with pytest.raises(_TranscodeError(), match="bad file"):
+                _save_upload_sync(fake_file, ".opus", 10 * 1024 * 1024)
