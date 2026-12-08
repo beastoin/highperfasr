@@ -11,16 +11,20 @@ import functools
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 from contextlib import asynccontextmanager
+from fractions import Fraction
 from pathlib import Path
 from typing import Optional
 
 import uvicorn
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
+from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from highperfasr.backends import resolve_backend
 from highperfasr.batch_engine import BatchEngine, QueueFullError
@@ -595,6 +599,386 @@ async def transcribe_batch(
                     os.unlink(p)
                 except OSError:
                     pass
+
+
+# --- Raw Frames Transcription ---
+
+
+_SELF_FRAMING_CODECS = frozenset({"aac", "flac", "mp3"})
+_RAW_PACKET_BYTES = 1024 * 1024
+_PCM_CHUNK_BYTES = 60 * 1024
+_MAX_RAW_SAMPLE_RATE = 384000
+
+
+class RawDecodeError(Exception):
+    pass
+
+
+def _decode_raw_frames_sync(
+    body: bytes,
+    codec: str,
+    sample_rate: int,
+    channels: int,
+    frame_size: int | None,
+    max_decoded_bytes: int | None,
+) -> str:
+    """Decode raw codec frames to a 16kHz mono WAV file."""
+    import struct
+
+    import av
+
+    _AVError = getattr(av, "FFmpegError", None) or av.AVError
+
+    if max_decoded_bytes is None:
+        max_decoded_bytes = config.get("batcher", {}).get("max_decoded_bytes", 100 * 1024 * 1024)
+    max_samples = (max_decoded_bytes - 44) // 2
+    if max_samples <= 0:
+        raise ValueError(f"Decoded audio exceeds {max_decoded_bytes} byte limit")
+
+    max_duration = config.get("batch_model", {}).get("max_file_duration_sec", 0)
+    limit_message = f"Decoded audio exceeds {max_decoded_bytes} byte limit"
+    if max_duration > 0 and int(max_duration * 16000) <= max_samples:
+        max_samples = int(max_duration * 16000)
+        limit_message = f"Audio exceeds max_file_duration_sec ({max_duration}s)"
+
+    if not 1 <= sample_rate <= _MAX_RAW_SAMPLE_RATE:
+        raise RawDecodeError(f"X-Sample-Rate must be between 1 and {_MAX_RAW_SAMPLE_RATE}")
+    if channels not in (1, 2):
+        raise RawDecodeError("X-Channels must be 1 (mono) or 2 (stereo)")
+    if frame_size is not None and not 1 <= frame_size <= _RAW_PACKET_BYTES:
+        raise RawDecodeError(f"X-Frame-Size must be between 1 and {_RAW_PACKET_BYTES}")
+    if not body:
+        raise RawDecodeError("No audio decoded from input")
+
+    try:
+        ctx = av.CodecContext.create(codec, "r")
+    except (ValueError, _AVError) as exc:
+        raise RawDecodeError(f"Unsupported codec: {codec}") from exc
+    if ctx.codec.type != "audio":
+        raise RawDecodeError(f"Unsupported codec: {codec} is not an audio codec")
+    try:
+        ctx.sample_rate = sample_rate
+        # channels is read-only in recent PyAV; layout sets it on all supported versions.
+        ctx.layout = "mono" if channels == 1 else "stereo"
+    except (ValueError, OverflowError, _AVError) as exc:
+        raise RawDecodeError(f"Invalid codec metadata: {exc}") from exc
+
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+    total_samples = 0
+    source_duration = Fraction(0)
+    pcm_chunks: list[bytes] = []
+
+    def _accumulate(resampled_frames):
+        nonlocal total_samples
+        for resampled in resampled_frames:
+            # Check before copying the resampled frame into Python memory.
+            total_samples += resampled.samples
+            if total_samples > max_samples:
+                raise ValueError(limit_message)
+            pcm_chunks.append(resampled.to_ndarray().tobytes())
+
+    def _resample(frame):
+        nonlocal source_duration
+        if not frame.sample_rate or frame.sample_rate < 0:
+            raise RawDecodeError("Decoded audio has an invalid sample rate")
+        source_duration += Fraction(frame.samples, frame.sample_rate)
+        # Preflight the expansion before libswresample allocates its output.
+        if source_duration * 16000 > max_samples:
+            raise ValueError(limit_message)
+        _accumulate(resampler.resample(frame))
+
+    def _decode_packet(packet):
+        if packet.size > _RAW_PACKET_BYTES:
+            raise RawDecodeError(f"Encoded frame exceeds {_RAW_PACKET_BYTES} byte limit")
+        for frame in ctx.decode(packet):
+            _resample(frame)
+
+    try:
+        codec_name = ctx.codec.name
+        if codec_name.startswith("pcm_"):
+            # Packed PCM sample widths are encoded in FFmpeg's codec names, including
+            # 24/32/64-bit variants. Companded PCM stores one byte per sample.
+            width = re.match(r"pcm_[suf](\d+)", codec_name)
+            sample_bytes = (
+                (int(width[1]) + 7) // 8
+                if width
+                else {
+                    "pcm_mulaw": 1,
+                    "pcm_alaw": 1,
+                    "pcm_vidc": 1,
+                    "pcm_s24daud": 3,
+                }.get(codec_name)
+            )
+            if sample_bytes is not None:
+                alignment = sample_bytes * channels
+                if len(body) % alignment:
+                    raise RawDecodeError(f"Body size {len(body)} not aligned to {alignment}-byte samples")
+                input_samples = len(body) // alignment
+                # Reject oversized PCM before allocating even the first decoded frame.
+                if Fraction(input_samples * 16000, sample_rate) > max_samples:
+                    raise ValueError(limit_message)
+                chunk_samples = max(1, _PCM_CHUNK_BYTES // alignment)
+                planar = codec_name.endswith("_planar")
+                for off in range(0, input_samples, chunk_samples):
+                    count = min(chunk_samples, input_samples - off)
+                    if planar:
+                        data = b"".join(
+                            body[
+                                (ch * input_samples + off)
+                                * sample_bytes : (ch * input_samples + off + count)
+                                * sample_bytes
+                            ]
+                            for ch in range(channels)
+                        )
+                    else:
+                        data = body[off * alignment : (off + count) * alignment]
+                    _decode_packet(av.Packet(data))
+            else:
+                # Unusual PCM packing still uses sample data, never length prefixes.
+                for off in range(0, len(body), _PCM_CHUNK_BYTES):
+                    _decode_packet(av.Packet(body[off : off + _PCM_CHUNK_BYTES]))
+        elif frame_size is not None:
+            if len(body) % frame_size:
+                raise RawDecodeError("Body size not aligned to X-Frame-Size")
+            for off in range(0, len(body), frame_size):
+                _decode_packet(av.Packet(body[off : off + frame_size]))
+        elif codec_name in _SELF_FRAMING_CODECS:
+            # Parse bounded chunks so decode() never materializes a whole recording.
+            for off in range(0, len(body), _PCM_CHUNK_BYTES):
+                for packet in ctx.parse(body[off : off + _PCM_CHUNK_BYTES]):
+                    _decode_packet(packet)
+            for packet in ctx.parse(None):
+                _decode_packet(packet)
+        else:
+            off = 0
+            while off < len(body):
+                if off + 4 > len(body):
+                    raise RawDecodeError("Truncated length prefix in frame stream")
+                pkt_len = struct.unpack_from("<I", body, off)[0]
+                off += 4
+                if pkt_len == 0 or off + pkt_len > len(body):
+                    raise RawDecodeError(f"Invalid frame length {pkt_len} at offset {off - 4}")
+                if pkt_len > _RAW_PACKET_BYTES:
+                    raise RawDecodeError(f"Encoded frame exceeds {_RAW_PACKET_BYTES} byte limit")
+                _decode_packet(av.Packet(body[off : off + pkt_len]))
+                off += pkt_len
+        for frame in ctx.decode(None):
+            _resample(frame)
+        _accumulate(resampler.resample(None))
+    except _AVError as exc:
+        raise RawDecodeError(f"Decode failed: {exc}") from exc
+
+    if total_samples == 0:
+        raise RawDecodeError("No audio decoded from input")
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        wav_path = tmp.name
+    try:
+        data_size = total_samples * 2
+        header = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF",
+            36 + data_size,
+            b"WAVE",
+            b"fmt ",
+            16,
+            1,
+            1,
+            16000,
+            32000,
+            2,
+            16,
+            b"data",
+            data_size,
+        )
+        with open(wav_path, "wb") as f:
+            f.write(header)
+            f.writelines(pcm_chunks)
+    except Exception:
+        try:
+            os.unlink(wav_path)
+        except OSError:
+            pass
+        raise
+
+    return wav_path
+
+
+async def _raw_body_chunks(request: Request, max_bytes: int):
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared_size = int(content_length)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length")
+        if declared_size < 0:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length")
+        if declared_size > max_bytes:
+            raise HTTPException(status_code=413, detail=f"Body exceeds {max_bytes} byte limit")
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail=f"Body exceeds {max_bytes} byte limit")
+        yield chunk
+
+
+async def _decode_raw(body, codec, sample_rate, channels, frame_size):
+    try:
+        return await asyncio.get_running_loop().run_in_executor(
+            None,
+            functools.partial(
+                _decode_raw_frames_sync,
+                body,
+                codec.strip().lower(),
+                sample_rate,
+                channels,
+                frame_size,
+                None,
+            ),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
+    except RawDecodeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+async def _submit_raw(wav_path, timestamps):
+    try:
+        return await batch_engine.submit(wav_path, timestamps=timestamps, owns_file=True)
+    except QueueFullError:
+        raise HTTPException(status_code=503, detail="Server overloaded — try again later")
+    except RuntimeError as exc:
+        if "max_file_duration_sec" in str(exc):
+            raise HTTPException(status_code=413, detail=str(exc))
+        raise
+
+
+@app.post(
+    "/v1/transcriptions:raw",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/octet-stream": {"schema": {"type": "string", "format": "binary"}},
+            },
+        }
+    },
+)
+async def transcribe_raw(
+    request: Request,
+    timestamps: bool = Query(False, description="Include word-level timestamps"),
+    x_audio_codec: str = Header(..., alias="X-Audio-Codec"),
+    x_sample_rate: int = Header(..., alias="X-Sample-Rate", ge=1, le=_MAX_RAW_SAMPLE_RATE),
+    x_channels: int = Header(1, alias="X-Channels", ge=1, le=2),
+    x_frame_size: int | None = Header(None, alias="X-Frame-Size", ge=1, le=_RAW_PACKET_BYTES),
+):
+    _require_batch()
+    body = bytearray()
+    async for chunk in _raw_body_chunks(request, _max_upload_bytes()):
+        body.extend(chunk)
+    if not body:
+        raise HTTPException(status_code=400, detail="Empty request body")
+    wav_path = await _decode_raw(body, x_audio_codec, x_sample_rate, x_channels, x_frame_size)
+    return JSONResponse(content=await _submit_raw(wav_path, timestamps))
+
+
+@app.post(
+    "/v1/transcriptions:raw:batch",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["files"],
+                        "properties": {
+                            "files": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": _MAX_BATCH_FILES,
+                                "items": {"type": "string", "format": "binary"},
+                            },
+                        },
+                    }
+                },
+            },
+        }
+    },
+)
+async def transcribe_raw_batch(
+    request: Request,
+    timestamps: bool = Query(False, description="Include word-level timestamps"),
+    x_audio_codec: str = Header(..., alias="X-Audio-Codec"),
+    x_sample_rate: int = Header(..., alias="X-Sample-Rate", ge=1, le=_MAX_RAW_SAMPLE_RATE),
+    x_channels: int = Header(1, alias="X-Channels", ge=1, le=2),
+    x_frame_size: int | None = Header(None, alias="X-Frame-Size", ge=1, le=_RAW_PACKET_BYTES),
+):
+    """Multipart files containing independent raw streams with shared codec headers."""
+    _require_batch()
+    max_bytes = _max_upload_bytes()
+
+    async def multipart_stream():
+        try:
+            async for chunk in _raw_body_chunks(request, max_bytes):
+                yield chunk
+        except HTTPException as exc:
+            # Starlette closes any spooled files when its stream raises this type.
+            raise MultiPartException(exc.detail) from exc
+
+    if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
+        raise HTTPException(status_code=422, detail="Expected multipart/form-data with files fields")
+    try:
+        form = await MultiPartParser(
+            request.headers,
+            multipart_stream(),
+            max_files=_MAX_BATCH_FILES,
+            max_fields=0,
+        ).parse()
+    except MultiPartException as exc:
+        status = 413 if "byte limit" in exc.message else 400
+        raise HTTPException(status_code=status, detail=exc.message)
+
+    try:
+        files = form.getlist("files")
+        if (
+            not files
+            or any(key != "files" for key, _ in form.multi_items())
+            or any(not isinstance(file, StarletteUploadFile) for file in files)
+        ):
+            raise HTTPException(status_code=422, detail="Expected one or more files fields")
+        tasks = []
+        output = []
+        # Decode in sequence to bound CPU and intermediate PCM memory. Submissions
+        # run concurrently to preserve GPU batching; gather observes every task.
+        try:
+            for file in files:
+                try:
+                    body = await file.read(max_bytes + 1)
+                    if not body:
+                        raise HTTPException(status_code=400, detail="Empty request body")
+                    if len(body) > max_bytes:
+                        raise HTTPException(status_code=413, detail=f"Body exceeds {max_bytes} byte limit")
+                    wav_path = await _decode_raw(body, x_audio_codec, x_sample_rate, x_channels, x_frame_size)
+                except HTTPException as exc:
+                    output.append({"error": exc.detail, "file": file.filename})
+                else:
+                    output.append(len(tasks))
+                    tasks.append(asyncio.create_task(_submit_raw(wav_path, timestamps)))
+        finally:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        for i, item in enumerate(output):
+            if isinstance(item, int):
+                result = results[item]
+                if isinstance(result, Exception):
+                    message = result.detail if isinstance(result, HTTPException) else str(result)
+                    output[i] = {"error": message, "file": files[i].filename}
+                else:
+                    output[i] = result
+        return JSONResponse(content={"results": output})
+    finally:
+        await form.close()
 
 
 # --- Embeddings ---

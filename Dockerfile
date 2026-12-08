@@ -35,6 +35,7 @@ RUN pip install --no-cache-dir \
     "python-multipart>=0.0.9" \
     "pyyaml>=6.0" \
     "numpy>=1.24" \
+    "av>=12.0" \
     && rm -rf /tmp/nemo-fork \
     && pip cache purge
 

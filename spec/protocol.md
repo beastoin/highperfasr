@@ -137,6 +137,47 @@ Upload multiple files for batch transcription.
 }
 ```
 
+### `POST /v1/transcriptions:raw`
+
+Send codec packets without an audio container. The request body is
+`application/octet-stream`. The response and `timestamps` query parameter match
+`POST /v1/transcriptions`.
+
+| Header | Required | Values |
+|--------|----------|--------|
+| `X-Audio-Codec` | Yes | FFmpeg audio decoder name, e.g. `opus`, `aac`, `pcm_s24le` |
+| `X-Sample-Rate` | Yes | Integer source rate, 1–384000 Hz |
+| `X-Channels` | No | 1 (mono, default) or 2 (stereo); other counts return 422 |
+| `X-Frame-Size` | No | Fixed encoded packet size, 1–1048576 bytes |
+
+PCM codecs accept concatenated samples with no length prefixes. AAC (ADTS), MP3,
+and FLAC accept a self-framing byte stream. Other codecs, including Opus, require
+`[uint32 little-endian packet length][packet bytes]` for each packet, or
+`X-Frame-Size` for equal-sized packets. Fixed-sized packet streams MUST contain
+complete packets. Each encoded packet is limited to 1 MiB.
+
+The server decodes to 16 kHz mono PCM16 and applies `batcher.max_decoded_bytes`
+(including the 44-byte WAV header) and `batch_model.max_file_duration_sec` per
+stream. It checks expansion before resampling. `batcher.max_upload_bytes` limits
+the incoming request while it is being read, including chunked uploads.
+Unsupported codecs, invalid metadata, and corrupt frames return 422. Empty
+bodies return 400, upload/decoded-size/duration limit violations return 413,
+and queue overload returns 503. These routes require batch serving mode.
+
+### `POST /v1/transcriptions:raw:batch`
+
+Send up to 64 independent raw streams as `multipart/form-data`, using repeated
+`files` fields. The codec headers above apply to every file; each file contains
+its own complete raw stream. `timestamps` applies to every transcription.
+`batcher.max_upload_bytes` limits the entire multipart request, including its
+headers and boundaries. Decoded-size and duration limits apply per file.
+
+Results preserve input order, using the same `{"results": [...]}` envelope as
+`POST /v1/transcriptions:batch`. A failed stream returns
+`{"error": "...", "file": "original filename"}` in its result slot; valid streams
+are still transcribed. Request-level errors (invalid headers, too many files,
+or an oversized multipart body) reject the entire request.
+
 ## 6. Streaming Transcription
 
 ### `WebSocket /v1/stream`
