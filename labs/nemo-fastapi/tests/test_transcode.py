@@ -388,6 +388,94 @@ class TestTranscodeAPI:
         assert list(tmp_path.iterdir()) == []
 
 
+@pytest.fixture(params=[
+    ("opus", "libopus"),
+    ("ogg", "libopus"),
+    ("mp3", "libmp3lame"),
+    ("m4a", "aac"),
+    ("aac", "aac"),
+    ("webm", "libopus"),
+    ("mp4", "aac"),
+    ("mkv", "flac"),
+], ids=lambda audio_format: audio_format[0])
+def encoded_audio(request, tmp_path):
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+    suffix, codec = request.param
+    path = tmp_path / f"input.{suffix}"
+    # Synthetic audio exercises codecs only; these tests do not measure WER.
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+            "-ac", "2", "-c:a", codec, str(path),
+        ],
+        check=True, capture_output=True, timeout=30,
+    )
+    content = path.read_bytes()
+    path.unlink()
+    return suffix, content
+
+
+def _assert_decoded_audio(path):
+    with wave.open(str(path), "rb") as wav:
+        assert wav.getframerate() == 16000
+        assert wav.getnchannels() == 1
+        assert wav.getsampwidth() == 2
+        # Lossy codecs may include a small amount of encoder padding.
+        assert 0.9 <= wav.getnframes() / wav.getframerate() <= 1.1
+        assert any(wav.readframes(wav.getnframes()))
+
+
+class TestRealFormatConversion:
+    def test_decodes_supported_format(self, monkeypatch, tmp_path, encoded_audio):
+        monkeypatch.setattr(_server_mod, "config", {})
+        suffix, content = encoded_audio
+        source = tmp_path / f"audio.{suffix}"
+        source.write_bytes(content)
+
+        decoded = Path(_transcode_to_wav(str(source)))
+        _assert_decoded_audio(decoded)
+        assert not source.exists()
+        decoded.unlink()
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+    def test_transcribes_after_conversion(self, monkeypatch, tmp_path, encoded_audio, batch):
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        monkeypatch.setattr(_server_mod, "config", {})
+        suffix, content = encoded_audio
+        expected = {"text": "test transcription", "words": [{"word": "test", "start": 0.0, "end": 0.5}]}
+
+        async def submit(path, *, timestamps, owns_file):
+            assert timestamps is True
+            assert owns_file is True
+            assert Path(path).suffix == ".wav"
+            _assert_decoded_audio(path)
+            # Only the decoded WAV remains when file ownership transfers.
+            assert list(tmp_path.iterdir()) == [Path(path)]
+            os.unlink(path)
+            return expected
+
+        engine = MagicMock()
+        engine.submit = AsyncMock(side_effect=submit)
+        monkeypatch.setattr(_server_mod, "batch_engine", engine)
+        client = TestClient(_server_mod.app)
+        try:
+            endpoint = "/v1/transcriptions:batch" if batch else "/v1/transcriptions"
+            field = "files" if batch else "file"
+            response = client.post(
+                endpoint + "?timestamps=true", files={field: (f"audio.{suffix}", content)}
+            )
+        finally:
+            client.close()
+
+        assert response.status_code == 200
+        assert response.json() == ({"results": [expected]} if batch else expected)
+        engine.submit.assert_awaited_once()
+        assert list(tmp_path.iterdir()) == []
+
+
 @pytest.fixture
 def corrupted_opus(tmp_path):
     if shutil.which("ffmpeg") is None:
