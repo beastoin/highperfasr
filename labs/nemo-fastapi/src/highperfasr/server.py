@@ -325,25 +325,21 @@ _NEEDS_TRANSCODE = frozenset({
     ".opus", ".ogg", ".webm", ".mp3", ".m4a", ".aac", ".mp4", ".mkv",
 })
 
-_FFMPEG_DEMUXERS = "ogg,matroska,webm,mp3,mov,aac,flac,wav,pcm_s16le"
-
 
 class TranscodeError(Exception):
     pass
 
 
 def _transcode_to_wav(src_path: str, max_decoded_bytes: Optional[int] = None) -> str:
-    import subprocess
-    import wave
+    import struct
+    import av
 
     wav_path = src_path + ".wav"
     validated = False
     try:
         if max_decoded_bytes is None:
             max_decoded_bytes = _max_decoded_bytes()
-        # Reserve header space and decode one extra sample to detect overflow.
-        # A successful ffmpeg exit at -t must never be treated as complete audio.
-        max_samples = (max_decoded_bytes - 4096) // 2
+        max_samples = (max_decoded_bytes - 44) // 2
         limit_message = f"Decoded audio exceeds {max_decoded_bytes} byte limit"
         max_duration = config.get("batch_model", {}).get("max_file_duration_sec", 0)
         if max_duration > 0 and int(max_duration * 16000) <= max_samples:
@@ -352,42 +348,48 @@ def _transcode_to_wav(src_path: str, max_decoded_bytes: Optional[int] = None) ->
         if max_samples <= 0:
             raise ValueError(limit_message)
 
-        result = subprocess.run(
-            [
-                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                "-protocol_whitelist", "file",
-                "-format_whitelist", _FFMPEG_DEMUXERS,
-                "-i", src_path,
-                "-map", "0:a:0", "-map_metadata", "-1",
-                "-af", "asetpts=N/SR/TB",
-                "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
-                "-t", f"{(max_samples + 1) / 16000:.7f}",
-                "-f", "wav", wav_path,
-            ],
-            capture_output=True,
-            timeout=30,
-            check=True,
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+        total_samples = 0
+        pcm_chunks: list[bytes] = []
+
+        try:
+            container = av.open(src_path)
+        except av.AVError as exc:
+            raise TranscodeError(f"Cannot open audio: {exc}") from exc
+
+        try:
+            audio_streams = container.streams.audio
+            if not audio_streams:
+                raise TranscodeError("No audio stream found")
+            for frame in container.decode(audio_streams[0]):
+                for resampled in resampler.resample(frame):
+                    raw = resampled.to_ndarray().tobytes()
+                    sample_count = len(raw) // 2
+                    total_samples += sample_count
+                    if total_samples > max_samples:
+                        raise ValueError(limit_message)
+                    pcm_chunks.append(raw)
+        except av.AVError as exc:
+            raise TranscodeError(f"Cannot decode audio: {exc}") from exc
+        finally:
+            container.close()
+
+        data_size = total_samples * 2
+        header = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF", 36 + data_size, b"WAVE",
+            b"fmt ", 16, 1, 1, 16000, 32000, 2, 16,
+            b"data", data_size,
         )
-        # ffmpeg can skip corrupt packets/pages and still exit zero. At error
-        # log level, any diagnostic means the output may have lost audio.
-        if result.stderr:
-            stderr = result.stderr[-500:].decode(errors="replace").strip()
-            raise TranscodeError(f"Cannot transcode to WAV: {stderr}")
-        with wave.open(wav_path, "rb") as wav:
-            if wav.getnframes() > max_samples:
-                raise ValueError(limit_message)
+        with open(wav_path, "wb") as f:
+            f.write(header)
+            for chunk in pcm_chunks:
+                f.write(chunk)
+
         if os.path.getsize(wav_path) > max_decoded_bytes:
             raise ValueError(f"Decoded audio exceeds {max_decoded_bytes} byte limit")
         validated = True
-    except subprocess.TimeoutExpired:
-        raise TranscodeError("Transcode timed out (30s limit)")
-    except subprocess.CalledProcessError as exc:
-        stderr = exc.stderr[-500:].decode(errors="replace").strip() if exc.stderr else ""
-        raise TranscodeError(f"Cannot transcode to WAV: {stderr}") from exc
-    except FileNotFoundError:
-        raise TranscodeError("ffmpeg not installed") from None
     finally:
-        # Keep the WAV only after successful validation, including limit checks.
         if not validated:
             try:
                 os.unlink(wav_path)
