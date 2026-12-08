@@ -316,6 +316,11 @@ def _max_upload_bytes() -> int:
     return config.get("batcher", {}).get("max_upload_bytes", 100 * 1024 * 1024)
 
 
+def _max_decoded_bytes() -> int:
+    # Shared by all retained files in a batch request, including passthroughs.
+    return config.get("batcher", {}).get("max_decoded_bytes", _max_upload_bytes())
+
+
 _NEEDS_TRANSCODE = frozenset({
     ".opus", ".ogg", ".webm", ".mp3", ".m4a", ".aac", ".mp4", ".mkv",
 })
@@ -327,46 +332,62 @@ class TranscodeError(Exception):
     pass
 
 
-def _transcode_to_wav(src_path: str) -> str:
+def _transcode_to_wav(src_path: str, max_decoded_bytes: Optional[int] = None) -> str:
     import subprocess
+    import wave
 
     wav_path = src_path + ".wav"
+    validated = False
     try:
+        if max_decoded_bytes is None:
+            max_decoded_bytes = _max_decoded_bytes()
+        # Reserve header space and decode one extra sample to detect overflow.
+        # A successful ffmpeg exit at -t must never be treated as complete audio.
+        max_samples = (max_decoded_bytes - 4096) // 2
+        limit_message = f"Decoded audio exceeds {max_decoded_bytes} byte limit"
+        max_duration = config.get("batch_model", {}).get("max_file_duration_sec", 0)
+        if max_duration > 0 and int(max_duration * 16000) <= max_samples:
+            max_samples = int(max_duration * 16000)
+            limit_message = f"Audio exceeds max_file_duration_sec ({max_duration}s)"
+        if max_samples <= 0:
+            raise ValueError(limit_message)
+
         subprocess.run(
             [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                 "-protocol_whitelist", "file",
                 "-format_whitelist", _FFMPEG_DEMUXERS,
                 "-i", src_path,
-                "-ar", "16000", "-ac", "1",
+                "-map", "0:a:0", "-map_metadata", "-1",
+                "-af", "asetpts=N/SR/TB",
+                "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
+                "-t", f"{(max_samples + 1) / 16000:.7f}",
                 "-f", "wav", wav_path,
             ],
             capture_output=True,
             timeout=30,
             check=True,
         )
+        with wave.open(wav_path, "rb") as wav:
+            if wav.getnframes() > max_samples:
+                raise ValueError(limit_message)
+        if os.path.getsize(wav_path) > max_decoded_bytes:
+            raise ValueError(f"Decoded audio exceeds {max_decoded_bytes} byte limit")
+        validated = True
     except subprocess.TimeoutExpired:
-        for p in (wav_path, src_path):
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
         raise TranscodeError("Transcode timed out (30s limit)")
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr[-500:].decode(errors="replace").strip() if exc.stderr else ""
-        for p in (wav_path, src_path):
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
         raise TranscodeError(f"Cannot transcode to WAV: {stderr}") from exc
     except FileNotFoundError:
-        try:
-            os.unlink(src_path)
-        except OSError:
-            pass
         raise TranscodeError("ffmpeg not installed") from None
-    else:
+    finally:
+        # Keep the WAV only after successful validation, including limit checks.
+        if not validated:
+            try:
+                os.unlink(wav_path)
+            except OSError:
+                pass
         try:
             os.unlink(src_path)
         except OSError:
@@ -374,7 +395,9 @@ def _transcode_to_wav(src_path: str) -> str:
     return wav_path
 
 
-def _save_upload_sync(src_file, suffix: str, max_bytes: int) -> str:
+def _save_upload_sync(src_file, suffix: str, max_bytes: int, max_decoded_bytes: Optional[int] = None) -> str:
+    if max_decoded_bytes is None:
+        max_decoded_bytes = _max_decoded_bytes()
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
         tmp_path = tmp.name
         total = 0
@@ -389,7 +412,10 @@ def _save_upload_sync(src_file, suffix: str, max_bytes: int) -> str:
                 raise ValueError(f"File exceeds {max_bytes} byte limit")
             tmp.write(chunk)
     if suffix.lower() in _NEEDS_TRANSCODE:
-        tmp_path = _transcode_to_wav(tmp_path)
+        tmp_path = _transcode_to_wav(tmp_path, max_decoded_bytes)
+    elif total > max_decoded_bytes:
+        os.unlink(tmp_path)
+        raise ValueError(f"Saved audio exceeds {max_decoded_bytes} byte limit")
     return tmp_path
 
 
@@ -451,6 +477,7 @@ async def transcribe_batch(
 
     max_bytes = _max_upload_bytes()
     loop = asyncio.get_running_loop()
+    remaining_bytes = _max_decoded_bytes()
     tmp_paths = []
     processing_errors = {}
     submitted_paths = set()
@@ -459,9 +486,10 @@ async def transcribe_batch(
             suffix = Path(f.filename).suffix if f.filename else ".wav"
             try:
                 path = await loop.run_in_executor(
-                    None, functools.partial(_save_upload_sync, f.file, suffix, max_bytes)
+                    None, functools.partial(_save_upload_sync, f.file, suffix, max_bytes, remaining_bytes)
                 )
                 tmp_paths.append(path)
+                remaining_bytes -= os.path.getsize(path)
             except (ValueError, TranscodeError) as exc:
                 tmp_paths.append(None)
                 processing_errors[i] = exc

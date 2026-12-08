@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import wave
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -22,12 +23,25 @@ _NEEDS_TRANSCODE = _server_mod._NEEDS_TRANSCODE
 _FFMPEG_DEMUXERS = _server_mod._FFMPEG_DEMUXERS
 
 
-def _transcode_to_wav(src_path: str) -> str:
-    return _server_mod._transcode_to_wav(src_path)
+def _transcode_to_wav(src_path: str, max_decoded_bytes=None) -> str:
+    return _server_mod._transcode_to_wav(src_path, max_decoded_bytes)
 
 
 def _TranscodeError():
     return _server_mod.TranscodeError
+
+
+def _write_wav(path, samples=160):
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * samples)
+
+
+def _fake_transcode(cmd, **kwargs):
+    _write_wav(cmd[-1])
+    return subprocess.CompletedProcess(cmd, 0)
 
 
 class TestNeedsTranscode:
@@ -67,7 +81,7 @@ class TestTranscodeToWav:
         src = tmp_path / "audio.opus"
         src.write_bytes(b"fake opus data")
 
-        with patch("subprocess.run") as mock_run:
+        with patch("subprocess.run", side_effect=_fake_transcode) as mock_run:
             mock_run.return_value = MagicMock(returncode=0)
             result = _transcode_to_wav(str(src))
 
@@ -76,7 +90,7 @@ class TestTranscodeToWav:
         args = mock_run.call_args
         cmd = args[0][0]
         assert cmd[0] == "ffmpeg"
-        assert "-t" not in cmd  # Duration limits belong to the inference worker; never truncate.
+        assert "-t" in cmd  # The extra sample detects overflow; truncated output is rejected.
         assert "-hide_banner" in cmd
         assert cmd[cmd.index("-loglevel") + 1] == "error"
         assert "-protocol_whitelist" in cmd
@@ -89,7 +103,7 @@ class TestTranscodeToWav:
         src = tmp_path / "audio.opus"
         src.write_bytes(b"fake opus data")
 
-        with patch("subprocess.run") as mock_run:
+        with patch("subprocess.run", side_effect=_fake_transcode) as mock_run:
             mock_run.return_value = MagicMock(returncode=0)
             _transcode_to_wav(str(src))
 
@@ -101,7 +115,7 @@ class TestTranscodeToWav:
         src = tmp_path / "audio.opus"
         src.write_bytes(b"fake opus data")
 
-        with patch("subprocess.run") as mock_run:
+        with patch("subprocess.run", side_effect=_fake_transcode) as mock_run:
             mock_run.return_value = MagicMock(returncode=0)
             _transcode_to_wav(str(src))
 
@@ -115,7 +129,7 @@ class TestTranscodeToWav:
         src.write_bytes(b"fake opus data")
         wav_path = str(src) + ".wav"
 
-        with patch("subprocess.run") as mock_run:
+        with patch("subprocess.run", side_effect=_fake_transcode) as mock_run:
             mock_run.return_value = MagicMock(returncode=0)
             Path(wav_path).write_bytes(b"fake wav")
             _transcode_to_wav(str(src))
@@ -284,7 +298,10 @@ class TestTranscodeAPI:
     )
     def test_single_and_batch_preserve_processing_errors(self, monkeypatch, tmp_path, failure, status, detail):
         monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-        monkeypatch.setattr(_server_mod, "config", {"batcher": {"max_upload_bytes": 4 if failure is None else 1024}})
+        monkeypatch.setattr(_server_mod, "config", {"batcher": {
+            "max_upload_bytes": 4 if failure is None else 1024,
+            "max_decoded_bytes": 65536,
+        }})
         engine = MagicMock()
         engine.submit = AsyncMock()
         monkeypatch.setattr(_server_mod, "batch_engine", engine)
@@ -306,7 +323,7 @@ class TestTranscodeAPI:
 
     def test_batch_keeps_successes_and_distinct_errors_in_order(self, monkeypatch, tmp_path):
         monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-        monkeypatch.setattr(_server_mod, "config", {"batcher": {"max_upload_bytes": 16}})
+        monkeypatch.setattr(_server_mod, "config", {"batcher": {"max_upload_bytes": 16, "max_decoded_bytes": 65536}})
 
         async def submit(path, *, timestamps, owns_file):
             assert Path(path).read_bytes() == b"RIFF"
@@ -350,4 +367,164 @@ class TestTranscodeAPI:
             ]
         }
         engine.submit.assert_awaited_once()
+        assert list(tmp_path.iterdir()) == []
+
+
+@pytest.fixture
+def compressed_audio(tmp_path):
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+    path = tmp_path / "long.opus"
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+            "-t", "10", "-c:a", "libopus", str(path),
+        ],
+        check=True, capture_output=True, timeout=30,
+    )
+    content = path.read_bytes()
+    path.unlink()
+    return content
+
+
+class TestDecodedLimits:
+    @pytest.mark.parametrize("duration_limit", [0, 1])
+    def test_real_opus_is_bounded_and_rejected(self, monkeypatch, tmp_path, compressed_audio, duration_limit):
+        monkeypatch.setattr(_server_mod, "config", {"batch_model": {"max_file_duration_sec": duration_limit}})
+        src = tmp_path / "audio.opus"
+        src.write_bytes(compressed_audio)
+        byte_limit = 65536
+        output_sizes = []
+        real_run = subprocess.run
+
+        def run(*args, **kwargs):
+            result = real_run(*args, **kwargs)
+            output_sizes.append(Path(args[0][-1]).stat().st_size)
+            return result
+
+        with patch("subprocess.run", side_effect=run):
+            with pytest.raises(ValueError, match="max_file_duration_sec" if duration_limit else "Decoded audio"):
+                _transcode_to_wav(str(src), byte_limit)
+
+        # Observe the output before cleanup: ten seconds would require 320 KB.
+        assert len(output_sizes) == 1
+        assert 32000 < output_sizes[0] <= byte_limit
+        assert not src.exists()
+        assert not Path(str(src) + ".wav").exists()
+
+    @pytest.mark.parametrize("samples", [15999, 16000, 16001])
+    @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+    def test_duration_boundary_preserves_all_samples_or_rejects(self, monkeypatch, tmp_path, samples):
+        monkeypatch.setattr(_server_mod, "config", {"batch_model": {"max_file_duration_sec": 1}})
+        original = tmp_path / "input.wav"
+        _write_wav(original, samples)
+        src = tmp_path / "audio.ogg"
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(original), "-c:a", "flac", str(src)],
+            check=True, capture_output=True, timeout=30,
+        )
+        if samples > 16000:
+            with pytest.raises(ValueError, match="max_file_duration_sec"):
+                _transcode_to_wav(str(src), 65536)
+            assert not Path(str(src) + ".wav").exists()
+        else:
+            result = _transcode_to_wav(str(src), 65536)
+            with wave.open(result, "rb") as wav:
+                assert wav.getnframes() == samples
+                assert wav.getframerate() == 16000
+                assert wav.getnchannels() == 1
+                assert wav.getsampwidth() == 2
+        assert not src.exists()
+
+    @pytest.mark.parametrize("samples", [15999, 16000, 16001])
+    @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+    def test_byte_boundary_preserves_all_samples_or_rejects(self, monkeypatch, tmp_path, samples):
+        monkeypatch.setattr(_server_mod, "config", {})
+        src = tmp_path / "audio.opus"
+        # Content sniffing supports WAV input too, avoiding lossy encoder padding.
+        _write_wav(src, samples)
+        budget = 16000 * 2 + 4096
+        if samples > 16000:
+            with pytest.raises(ValueError, match="Decoded audio"):
+                _transcode_to_wav(str(src), budget)
+            assert not Path(str(src) + ".wav").exists()
+        else:
+            result = _transcode_to_wav(str(src), budget)
+            assert Path(result).stat().st_size <= budget
+            with wave.open(result, "rb") as wav:
+                assert wav.getnframes() == samples
+        assert not src.exists()
+
+    def test_exhausted_budget_skips_conversion_and_cleans_upload(self, tmp_path):
+        src = tmp_path / "audio.opus"
+        src.write_bytes(b"compressed audio")
+        with patch("subprocess.run") as run:
+            with pytest.raises(ValueError, match="Decoded audio exceeds 0 byte limit"):
+                _transcode_to_wav(str(src), 0)
+        run.assert_not_called()
+        assert not src.exists()
+
+    @pytest.mark.parametrize("duration_limit", [0, 1])
+    def test_api_rejects_oversize_without_inference(self, monkeypatch, tmp_path, compressed_audio, duration_limit):
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        monkeypatch.setattr(_server_mod, "config", {
+            "batcher": {"max_decoded_bytes": 65536},
+            "batch_model": {"max_file_duration_sec": duration_limit},
+        })
+        engine = MagicMock()
+        engine.submit = AsyncMock()
+        monkeypatch.setattr(_server_mod, "batch_engine", engine)
+        client = TestClient(_server_mod.app)
+        try:
+            single = client.post("/v1/transcriptions", files={"file": ("long.opus", compressed_audio)})
+            batch = client.post("/v1/transcriptions:batch", files={"files": ("long.opus", compressed_audio)})
+        finally:
+            client.close()
+        detail = (
+            "Audio exceeds max_file_duration_sec (1s)" if duration_limit
+            else "Decoded audio exceeds 65536 byte limit"
+        )
+        assert single.status_code == 413
+        assert single.json() == {"detail": detail}
+        assert batch.status_code == 200
+        assert batch.json() == {"results": [{"file": "long.opus", "error": detail}]}
+        engine.submit.assert_not_awaited()
+        assert list(tmp_path.iterdir()) == []
+
+    def test_batch_shares_budget_and_preserves_input_order(self, monkeypatch, tmp_path, compressed_audio):
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        monkeypatch.setattr(_server_mod, "config", {"batcher": {"max_decoded_bytes": 350000}})
+        retained_sizes = []
+
+        async def submit(path, *, timestamps, owns_file):
+            retained_sizes.append(sum(p.stat().st_size for p in tmp_path.iterdir()))
+            assert owns_file is True
+            size = Path(path).stat().st_size
+            os.unlink(path)
+            return {"bytes": size}
+
+        engine = MagicMock()
+        engine.submit = AsyncMock(side_effect=submit)
+        monkeypatch.setattr(_server_mod, "batch_engine", engine)
+        client = TestClient(_server_mod.app)
+        try:
+            response = client.post("/v1/transcriptions:batch", files=[
+                ("files", ("first.opus", compressed_audio)),
+                ("files", ("second.opus", compressed_audio)),
+                ("files", ("large.wav", b"x" * 40000)),
+                ("files", ("small.wav", b"RIFF")),
+            ])
+        finally:
+            client.close()
+        assert response.status_code == 200
+        results = response.json()["results"]
+        first_size = results[0]["bytes"]
+        assert first_size >= 320000
+        remaining = 350000 - first_size
+        assert results[1] == {"file": "second.opus", "error": f"Decoded audio exceeds {remaining} byte limit"}
+        assert results[2] == {"file": "large.wav", "error": f"Saved audio exceeds {remaining} byte limit"}
+        assert results[3] == {"bytes": 4}
+        assert engine.submit.await_count == 2
+        assert max(retained_sizes) <= 350000
         assert list(tmp_path.iterdir()) == []
