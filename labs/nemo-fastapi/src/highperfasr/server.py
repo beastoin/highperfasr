@@ -330,9 +330,18 @@ class TranscodeError(Exception):
     pass
 
 
+_SAFE_DEMUXERS = frozenset({
+    "wav", "flac", "ogg", "mp3", "aac", "m4a", "mp4", "matroska", "webm",
+    "mov", "avi", "asf", "mpc", "ape", "wv", "tta", "tak",
+})
+
+
 def _transcode_to_wav(src_path: str, max_decoded_bytes: Optional[int] = None) -> str:
     import struct
     import av
+    import av.logging
+
+    _AVError = getattr(av, "FFmpegError", None) or av.AVError
 
     wav_path = src_path + ".wav"
     validated = False
@@ -352,27 +361,62 @@ def _transcode_to_wav(src_path: str, max_decoded_bytes: Optional[int] = None) ->
         total_samples = 0
         pcm_chunks: list[bytes] = []
 
+        demuxer_list = ",".join(sorted(_SAFE_DEMUXERS))
         try:
-            container = av.open(src_path)
-        except av.AVError as exc:
+            container = av.open(
+                src_path,
+                options={
+                    "protocol_whitelist": "file",
+                    "format_whitelist": demuxer_list,
+                },
+            )
+        except _AVError as exc:
             raise TranscodeError(f"Cannot open audio: {exc}") from exc
+
+        def _accumulate(resampled_frames):
+            nonlocal total_samples
+            for resampled in resampled_frames:
+                raw = resampled.to_ndarray().tobytes()
+                sample_count = len(raw) // 2
+                total_samples += sample_count
+                if total_samples > max_samples:
+                    raise ValueError(limit_message)
+                pcm_chunks.append(raw)
 
         try:
             audio_streams = container.streams.audio
             if not audio_streams:
                 raise TranscodeError("No audio stream found")
-            for frame in container.decode(audio_streams[0]):
-                for resampled in resampler.resample(frame):
-                    raw = resampled.to_ndarray().tobytes()
-                    sample_count = len(raw) // 2
-                    total_samples += sample_count
-                    if total_samples > max_samples:
-                        raise ValueError(limit_message)
-                    pcm_chunks.append(raw)
-        except av.AVError as exc:
+            expected_duration = None
+            stream = audio_streams[0]
+            if stream.duration and stream.time_base:
+                expected_duration = float(stream.duration * stream.time_base)
+            with av.logging.Capture(local=False) as log_capture:
+                for frame in container.decode(stream):
+                    _accumulate(resampler.resample(frame))
+                _accumulate(resampler.resample(None))
+        except _AVError as exc:
             raise TranscodeError(f"Cannot decode audio: {exc}") from exc
         finally:
             container.close()
+
+        diagnostics = [
+            msg for level, _ctx, msg in log_capture
+            if level <= av.logging.ERROR
+        ]
+        if diagnostics:
+            msg = diagnostics[-1].strip()
+            if len(msg) > 500:
+                msg = msg[-500:]
+            raise TranscodeError(f"Cannot transcode to WAV: {msg}")
+
+        if expected_duration is not None and total_samples > 0:
+            actual_duration = total_samples / 16000
+            if actual_duration < expected_duration * 0.9:
+                raise TranscodeError(
+                    f"Decoded {actual_duration:.1f}s but expected "
+                    f"{expected_duration:.1f}s — possible corruption"
+                )
 
         data_size = total_samples * 2
         header = struct.pack(

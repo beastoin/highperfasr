@@ -78,9 +78,11 @@ class TestTranscodeToWav:
         mock_frame.to_ndarray.return_value = np.zeros(samples_per_frame, dtype="int16").reshape(1, -1)
 
         mock_resampler = MagicMock()
-        mock_resampler.resample.return_value = [mock_frame]
+        mock_resampler.resample.side_effect = lambda frame: [mock_frame] if frame is not None else []
 
         mock_stream = MagicMock()
+        mock_stream.duration = None
+        mock_stream.time_base = None
         mock_container = MagicMock()
         mock_container.streams.audio = [mock_stream]
         mock_container.decode.return_value = [MagicMock()] * num_frames
