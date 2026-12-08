@@ -333,7 +333,145 @@ def _max_upload_bytes() -> int:
     return config.get("batcher", {}).get("max_upload_bytes", 100 * 1024 * 1024)
 
 
-def _save_upload_sync(src_file, suffix: str, max_bytes: int) -> str:
+def _max_decoded_bytes() -> int:
+    # Shared by all retained files in a batch request, including passthroughs.
+    return config.get("batcher", {}).get("max_decoded_bytes", _max_upload_bytes())
+
+
+_NEEDS_TRANSCODE = frozenset({
+    ".opus", ".ogg", ".webm", ".mp3", ".m4a", ".aac", ".mp4", ".mkv",
+})
+
+
+class TranscodeError(Exception):
+    pass
+
+
+_SAFE_DEMUXERS = frozenset({
+    "wav", "flac", "ogg", "mp3", "aac", "m4a", "mp4", "matroska", "webm",
+    "mov", "avi", "asf", "mpc", "ape", "wv", "tta", "tak",
+})
+
+
+def _transcode_to_wav(src_path: str, max_decoded_bytes: Optional[int] = None) -> str:
+    import struct
+    import av
+    import av.logging
+
+    _AVError = getattr(av, "FFmpegError", None) or av.AVError
+
+    wav_path = src_path + ".wav"
+    validated = False
+    try:
+        if max_decoded_bytes is None:
+            max_decoded_bytes = _max_decoded_bytes()
+        max_samples = (max_decoded_bytes - 44) // 2
+        limit_message = f"Decoded audio exceeds {max_decoded_bytes} byte limit"
+        max_duration = config.get("batch_model", {}).get("max_file_duration_sec", 0)
+        if max_duration > 0 and int(max_duration * 16000) <= max_samples:
+            max_samples = int(max_duration * 16000)
+            limit_message = f"Audio exceeds max_file_duration_sec ({max_duration}s)"
+        if max_samples <= 0:
+            raise ValueError(limit_message)
+
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+        total_samples = 0
+        pcm_chunks: list[bytes] = []
+
+        demuxer_list = ",".join(sorted(_SAFE_DEMUXERS))
+        try:
+            container = av.open(
+                src_path,
+                options={
+                    "protocol_whitelist": "file",
+                    "format_whitelist": demuxer_list,
+                },
+            )
+        except _AVError as exc:
+            raise TranscodeError(f"Cannot open audio: {exc}") from exc
+
+        def _accumulate(resampled_frames):
+            nonlocal total_samples
+            for resampled in resampled_frames:
+                raw = resampled.to_ndarray().tobytes()
+                sample_count = len(raw) // 2
+                total_samples += sample_count
+                if total_samples > max_samples:
+                    raise ValueError(limit_message)
+                pcm_chunks.append(raw)
+
+        try:
+            audio_streams = container.streams.audio
+            if not audio_streams:
+                raise TranscodeError("No audio stream found")
+            expected_duration = None
+            stream = audio_streams[0]
+            if stream.duration and stream.time_base:
+                expected_duration = float(stream.duration * stream.time_base)
+            prev_level = av.logging.get_level()
+            av.logging.set_level(av.logging.ERROR)
+            try:
+                with av.logging.Capture(local=True) as log_capture:
+                    for frame in container.decode(stream):
+                        _accumulate(resampler.resample(frame))
+                    _accumulate(resampler.resample(None))
+            finally:
+                av.logging.set_level(prev_level)
+        except _AVError as exc:
+            raise TranscodeError(f"Cannot decode audio: {exc}") from exc
+        finally:
+            container.close()
+
+        diagnostics = [
+            msg for level, _ctx, msg in log_capture
+            if level <= av.logging.ERROR
+        ]
+        if diagnostics:
+            msg = diagnostics[-1].strip()
+            if len(msg) > 500:
+                msg = msg[-500:]
+            raise TranscodeError(f"Cannot transcode to WAV: {msg}")
+
+        if expected_duration is not None and total_samples > 0:
+            actual_duration = total_samples / 16000
+            lost = expected_duration - actual_duration
+            if lost > 1.0 and actual_duration < expected_duration * 0.9:
+                raise TranscodeError(
+                    f"Decoded {actual_duration:.1f}s but expected "
+                    f"{expected_duration:.1f}s — possible corruption"
+                )
+
+        data_size = total_samples * 2
+        header = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF", 36 + data_size, b"WAVE",
+            b"fmt ", 16, 1, 1, 16000, 32000, 2, 16,
+            b"data", data_size,
+        )
+        with open(wav_path, "wb") as f:
+            f.write(header)
+            for chunk in pcm_chunks:
+                f.write(chunk)
+
+        if os.path.getsize(wav_path) > max_decoded_bytes:
+            raise ValueError(f"Decoded audio exceeds {max_decoded_bytes} byte limit")
+        validated = True
+    finally:
+        if not validated:
+            try:
+                os.unlink(wav_path)
+            except OSError:
+                pass
+        try:
+            os.unlink(src_path)
+        except OSError:
+            pass
+    return wav_path
+
+
+def _save_upload_sync(src_file, suffix: str, max_bytes: int, max_decoded_bytes: Optional[int] = None) -> str:
+    if max_decoded_bytes is None:
+        max_decoded_bytes = _max_decoded_bytes()
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
         tmp_path = tmp.name
         total = 0
@@ -347,6 +485,11 @@ def _save_upload_sync(src_file, suffix: str, max_bytes: int) -> str:
                 os.unlink(tmp_path)
                 raise ValueError(f"File exceeds {max_bytes} byte limit")
             tmp.write(chunk)
+    if suffix.lower() in _NEEDS_TRANSCODE:
+        tmp_path = _transcode_to_wav(tmp_path, max_decoded_bytes)
+    elif total > max_decoded_bytes:
+        os.unlink(tmp_path)
+        raise ValueError(f"Saved audio exceeds {max_decoded_bytes} byte limit")
     return tmp_path
 
 
@@ -380,6 +523,8 @@ async def transcribe(
         tmp_path = await loop.run_in_executor(None, functools.partial(_save_upload_sync, file.file, suffix, max_bytes))
     except ValueError as exc:
         raise HTTPException(status_code=413, detail=str(exc))
+    except TranscodeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
     try:
         result = await batch_engine.submit(tmp_path, timestamps=timestamps, owns_file=True)
@@ -406,24 +551,28 @@ async def transcribe_batch(
 
     max_bytes = _max_upload_bytes()
     loop = asyncio.get_running_loop()
+    remaining_bytes = _max_decoded_bytes()
     tmp_paths = []
+    processing_errors = {}
     submitted_paths = set()
     try:
-        for f in files:
+        for i, f in enumerate(files):
             suffix = Path(f.filename).suffix if f.filename else ".wav"
             try:
                 path = await loop.run_in_executor(
-                    None, functools.partial(_save_upload_sync, f.file, suffix, max_bytes)
+                    None, functools.partial(_save_upload_sync, f.file, suffix, max_bytes, remaining_bytes)
                 )
                 tmp_paths.append(path)
-            except ValueError:
+                remaining_bytes -= os.path.getsize(path)
+            except (ValueError, TranscodeError) as exc:
                 tmp_paths.append(None)
+                processing_errors[i] = exc
 
         tasks = []
         for i, p in enumerate(tmp_paths):
             if p is None:
                 fut = loop.create_future()
-                fut.set_exception(ValueError(f"File {files[i].filename} exceeds size limit"))
+                fut.set_exception(processing_errors[i])
                 tasks.append(fut)
             else:
                 tasks.append(batch_engine.submit(p, timestamps=timestamps, owns_file=True))
