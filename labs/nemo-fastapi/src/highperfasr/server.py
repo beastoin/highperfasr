@@ -333,9 +333,6 @@ def _max_upload_bytes() -> int:
     return config.get("batcher", {}).get("max_upload_bytes", 100 * 1024 * 1024)
 
 
-_NEEDS_TRANSCODE = frozenset({".opus", ".ogg", ".webm", ".mp3", ".m4a", ".aac", ".mp4", ".mkv"})
-
-
 def _save_upload_sync(src_file, suffix: str, max_bytes: int) -> str:
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
         tmp_path = tmp.name
@@ -350,34 +347,7 @@ def _save_upload_sync(src_file, suffix: str, max_bytes: int) -> str:
                 os.unlink(tmp_path)
                 raise ValueError(f"File exceeds {max_bytes} byte limit")
             tmp.write(chunk)
-    if suffix.lower() in _NEEDS_TRANSCODE:
-        tmp_path = _transcode_to_wav(tmp_path)
     return tmp_path
-
-
-def _transcode_to_wav(src_path: str) -> str:
-    import subprocess
-
-    wav_path = src_path + ".wav"
-    try:
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", src_path, "-ar", "16000", "-ac", "1", "-f", "wav", wav_path],
-            capture_output=True,
-            timeout=30,
-            check=True,
-        )
-    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
-        try:
-            os.unlink(wav_path)
-        except OSError:
-            pass
-        raise ValueError(f"Cannot transcode to WAV: {exc}") from exc
-    finally:
-        try:
-            os.unlink(src_path)
-        except OSError:
-            pass
-    return wav_path
 
 
 def _require_batch():
