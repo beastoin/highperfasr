@@ -86,12 +86,32 @@ class TestDecodeRawFramesSync:
                 b"", "pcm_s16le", 16000, 1, None, None,
             )
 
-    def test_too_short_audio_raises(self, monkeypatch):
+    @pytest.mark.parametrize("num_samples", [1, 100, 159, 160, 319])
+    def test_too_short_audio_raises(self, monkeypatch, num_samples):
         monkeypatch.setattr(_server_mod, "config", {})
-        samples = b"\x00\x01" * 100  # 100 samples — below 320 minimum
+        samples = b"\x00\x01" * num_samples
         with pytest.raises(_RawDecodeError(), match="too short"):
             _server_mod._decode_raw_frames_sync(
                 samples, "pcm_s16le", 16000, 1, None, None,
+            )
+
+    @pytest.mark.parametrize("num_samples", [320, 321, 480])
+    def test_min_duration_boundary_passes(self, monkeypatch, num_samples):
+        monkeypatch.setattr(_server_mod, "config", {})
+        samples = b"\x00\x01" * num_samples
+        path = _server_mod._decode_raw_frames_sync(
+            samples, "pcm_s16le", 16000, 1, None, None,
+        )
+        import os
+        os.unlink(path)
+
+    def test_too_short_stereo_raises(self, monkeypatch):
+        monkeypatch.setattr(_server_mod, "config", {})
+        # 200 stereo samples → 100 mono samples after downmix → too short
+        samples = b"\x00\x01\x00\x02" * 200
+        with pytest.raises(_RawDecodeError(), match="too short"):
+            _server_mod._decode_raw_frames_sync(
+                samples, "pcm_s16le", 16000, 2, None, None,
             )
 
     def test_max_decoded_bytes_enforced(self, monkeypatch):
@@ -520,6 +540,19 @@ class TestRawAPIRegressions:
         assert response.status_code == 422
         engine.submit.assert_not_awaited()
 
+    def test_short_audio_returns_422_no_engine_call(self, monkeypatch):
+        client, engine = self._make_client(monkeypatch)
+        short_pcm = b"\x00\x01" * 319  # 319 samples, below 320 minimum
+        response = client.post(
+            "/v1/transcriptions:raw",
+            content=short_pcm,
+            headers={"X-Audio-Codec": "pcm_s16le", "X-Sample-Rate": "16000"},
+        )
+        client.close()
+        assert response.status_code == 422
+        assert "too short" in response.json()["detail"]
+        engine.submit.assert_not_awaited()
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("content_length,expected_chunks", [(None, 2), ("1000", 0)])
     async def test_streaming_upload_rejected_without_reading_remainder(
@@ -597,6 +630,25 @@ class TestRawBatchEndpoint:
         assert response.json() == {"results": [{"text": "1600"}, {"text": "3200"}]}
         assert engine.submit.await_count == 2
         assert all(call.kwargs == {"timestamps": True, "owns_file": True} for call in engine.submit.call_args_list)
+
+    def test_batch_short_audio_isolated_from_valid(self, client_engine):
+        client, engine = client_engine
+        short_pcm = b"\x00\x01" * 100  # 100 samples, too short
+        valid_pcm = b"\x00\x01" * 400  # 400 samples, valid
+        response = client.post(
+            "/v1/transcriptions:raw:batch",
+            headers=self.headers,
+            files=[
+                ("files", ("short.raw", short_pcm)),
+                ("files", ("valid.raw", valid_pcm)),
+            ],
+        )
+        assert response.status_code == 200
+        results = response.json()["results"]
+        assert "too short" in results[0]["error"]
+        assert results[0]["file"] == "short.raw"
+        assert results[1] == {"text": "400"}
+        engine.submit.assert_awaited_once()
 
     def test_partial_decode_errors_preserve_order(self, client_engine):
         client, engine = client_engine

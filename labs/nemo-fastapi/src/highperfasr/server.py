@@ -770,7 +770,7 @@ def _decode_raw_frames_sync(
 
     if total_samples == 0:
         raise RawDecodeError("No audio decoded from input")
-    _MIN_SAMPLES_16K = 320  # 20 ms — NeMo mel spectrogram needs ≥ hop_length (160)
+    _MIN_SAMPLES_16K = 320  # 2 × hop_length (160) — NeMo needs ≥ 2 feature frames
     if total_samples < _MIN_SAMPLES_16K:
         raise RawDecodeError(
             f"Decoded audio too short ({total_samples} samples at 16 kHz, "
@@ -858,8 +858,6 @@ async def _submit_raw(wav_path, timestamps):
         if "max_file_duration_sec" in str(exc):
             raise HTTPException(status_code=413, detail=str(exc))
         raise
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
 
 
 @app.post(
