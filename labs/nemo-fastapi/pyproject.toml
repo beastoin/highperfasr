@@ -74,3 +74,6 @@ line_length = 119
 
 [tool.ruff]
 line-length = 119
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
