@@ -770,6 +770,12 @@ def _decode_raw_frames_sync(
 
     if total_samples == 0:
         raise RawDecodeError("No audio decoded from input")
+    _MIN_SAMPLES_16K = 320  # 2 × hop_length (160) — NeMo needs ≥ 2 feature frames
+    if total_samples < _MIN_SAMPLES_16K:
+        raise RawDecodeError(
+            f"Decoded audio too short ({total_samples} samples at 16 kHz, "
+            f"minimum {_MIN_SAMPLES_16K})"
+        )
 
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
         wav_path = tmp.name

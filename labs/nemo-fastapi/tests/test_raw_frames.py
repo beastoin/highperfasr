@@ -86,6 +86,34 @@ class TestDecodeRawFramesSync:
                 b"", "pcm_s16le", 16000, 1, None, None,
             )
 
+    @pytest.mark.parametrize("num_samples", [1, 100, 159, 160, 319])
+    def test_too_short_audio_raises(self, monkeypatch, num_samples):
+        monkeypatch.setattr(_server_mod, "config", {})
+        samples = b"\x00\x01" * num_samples
+        with pytest.raises(_RawDecodeError(), match="too short"):
+            _server_mod._decode_raw_frames_sync(
+                samples, "pcm_s16le", 16000, 1, None, None,
+            )
+
+    @pytest.mark.parametrize("num_samples", [320, 321, 480])
+    def test_min_duration_boundary_passes(self, monkeypatch, num_samples):
+        monkeypatch.setattr(_server_mod, "config", {})
+        samples = b"\x00\x01" * num_samples
+        path = _server_mod._decode_raw_frames_sync(
+            samples, "pcm_s16le", 16000, 1, None, None,
+        )
+        import os
+        os.unlink(path)
+
+    def test_too_short_stereo_raises(self, monkeypatch):
+        monkeypatch.setattr(_server_mod, "config", {})
+        # 200 stereo samples → 100 mono samples after downmix → too short
+        samples = b"\x00\x01\x00\x02" * 200
+        with pytest.raises(_RawDecodeError(), match="too short"):
+            _server_mod._decode_raw_frames_sync(
+                samples, "pcm_s16le", 16000, 2, None, None,
+            )
+
     def test_max_decoded_bytes_enforced(self, monkeypatch):
         monkeypatch.setattr(_server_mod, "config", {})
         samples = b"\x00\x01" * 16000  # 1s at 16kHz
@@ -512,6 +540,19 @@ class TestRawAPIRegressions:
         assert response.status_code == 422
         engine.submit.assert_not_awaited()
 
+    def test_short_audio_returns_422_no_engine_call(self, monkeypatch):
+        client, engine = self._make_client(monkeypatch)
+        short_pcm = b"\x00\x01" * 319  # 319 samples, below 320 minimum
+        response = client.post(
+            "/v1/transcriptions:raw",
+            content=short_pcm,
+            headers={"X-Audio-Codec": "pcm_s16le", "X-Sample-Rate": "16000"},
+        )
+        client.close()
+        assert response.status_code == 422
+        assert "too short" in response.json()["detail"]
+        engine.submit.assert_not_awaited()
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("content_length,expected_chunks", [(None, 2), ("1000", 0)])
     async def test_streaming_upload_rejected_without_reading_remainder(
@@ -590,6 +631,25 @@ class TestRawBatchEndpoint:
         assert engine.submit.await_count == 2
         assert all(call.kwargs == {"timestamps": True, "owns_file": True} for call in engine.submit.call_args_list)
 
+    def test_batch_short_audio_isolated_from_valid(self, client_engine):
+        client, engine = client_engine
+        short_pcm = b"\x00\x01" * 100  # 100 samples, too short
+        valid_pcm = b"\x00\x01" * 400  # 400 samples, valid
+        response = client.post(
+            "/v1/transcriptions:raw:batch",
+            headers=self.headers,
+            files=[
+                ("files", ("short.raw", short_pcm)),
+                ("files", ("valid.raw", valid_pcm)),
+            ],
+        )
+        assert response.status_code == 200
+        results = response.json()["results"]
+        assert "too short" in results[0]["error"]
+        assert results[0]["file"] == "short.raw"
+        assert results[1] == {"text": "400"}
+        engine.submit.assert_awaited_once()
+
     def test_partial_decode_errors_preserve_order(self, client_engine):
         client, engine = client_engine
         response = client.post(
@@ -650,16 +710,18 @@ class TestRawBatchEndpoint:
 
     def test_decoded_limit_is_per_stream(self, client_engine, monkeypatch):
         client, engine = client_engine
-        monkeypatch.setattr(_server_mod, "config", {"batcher": {"max_decoded_bytes": 144}})
+        monkeypatch.setattr(_server_mod, "config", {"batcher": {"max_decoded_bytes": 800}})
+        long_pcm = b"\x00\x01" * 500  # 500 samples → 1000 bytes, over 800 limit
+        short_pcm = b"\x00\x01" * 350  # 350 samples → 700 bytes, under limit
         response = client.post(
             "/v1/transcriptions:raw:batch",
             headers=self.headers,
-            files=[("files", ("long.raw", bytes(102))), ("files", ("short.raw", bytes(100)))],
+            files=[("files", ("long.raw", long_pcm)), ("files", ("short.raw", short_pcm))],
         )
         assert response.status_code == 200
         results = response.json()["results"]
         assert "Decoded audio exceeds" in results[0]["error"]
-        assert results[1] == {"text": "50"}
+        assert results[1] == {"text": "350"}
         engine.submit.assert_awaited_once()
 
     def test_real_opus_streams(self, client_engine, opus_packets):
@@ -729,12 +791,14 @@ class TestRawBatchEndpoint:
             return await success_submit(path, timestamps=timestamps, owns_file=owns_file)
 
         engine.submit.side_effect = submit
+        pcm_a = b"\x00\x01" * 400  # 400 samples, above 320 minimum
+        pcm_b = b"\x00\x01" * 500  # 500 samples
         response = client.post(
             "/v1/transcriptions:raw:batch",
             headers=self.headers,
-            files=[("files", ("rejected.raw", bytes(32))), ("files", ("accepted.raw", bytes(64)))],
+            files=[("files", ("rejected.raw", pcm_a)), ("files", ("accepted.raw", pcm_b))],
         )
         assert response.status_code == 200
         results = response.json()["results"]
         assert results[0] == {"error": "Server overloaded — try again later", "file": "rejected.raw"}
-        assert results[1] == {"text": "32"}
+        assert results[1] == {"text": "500"}
